@@ -2,28 +2,33 @@ package com.denchik.client;
 
 import com.denchik.DenchikEntity;
 import com.denchik.DenchikMod;
+import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.model.geom.ModelLayers;
-import net.minecraft.client.model.player.PlayerModel;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.HumanoidMobRenderer;
-import net.minecraft.client.renderer.entity.state.AvatarRenderState;
+import net.minecraft.client.renderer.entity.state.HumanoidRenderState;
 import net.minecraft.resources.Identifier;
 
-public class DenchikRenderer extends HumanoidMobRenderer<DenchikEntity, AvatarRenderState, PlayerModel> {
+/**
+ * Важно: здесь нельзя использовать AvatarRenderState и PlayerModel. Такие объекты игра
+ * отдаёт стандартному рендеру игрока, и вместо нашего скина рисуется Стив.
+ */
+public class DenchikRenderer
+        extends HumanoidMobRenderer<DenchikEntity, HumanoidRenderState, HumanoidModel<HumanoidRenderState>> {
     private static final Identifier SKIN = DenchikMod.id("textures/entity/denchik.png");
 
     public DenchikRenderer(EntityRendererProvider.Context context) {
-        // true = тонкие руки (тип модели Alex)
-        super(context, new PlayerModel(context.bakeLayer(ModelLayers.PLAYER_SLIM), true), 0.5f);
+        // сетка игрока с тонкими руками (тип Alex)
+        super(context, new HumanoidModel<>(context.bakeLayer(ModelLayers.PLAYER_SLIM)), 0.5f);
     }
 
     @Override
-    public AvatarRenderState createRenderState() {
-        return new AvatarRenderState();
+    public HumanoidRenderState createRenderState() {
+        return new HumanoidRenderState();
     }
 
     @Override
-    public Identifier getTextureLocation(AvatarRenderState state) {
+    public Identifier getTextureLocation(HumanoidRenderState state) {
         return SKIN;
     }
 }

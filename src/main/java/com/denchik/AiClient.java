@@ -1,6 +1,7 @@
 package com.denchik;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -25,19 +26,21 @@ import com.google.gson.JsonParser;
 public final class AiClient {
     private static final String DEFAULT_URL = "https://api.groq.com/openai/v1/chat/completions";
     private static final String DEFAULT_MODEL = "openai/gpt-oss-120b";
-    private static final String DEFAULT_PROMPT = """
-            Ты Дэнчик, NPC в Minecraft, напарник игрока. Характер: угрюмый, дерзкий, недружелюбный, \
-            несерьёзный, но смешной. Иногда помогаешь, но с недовольством.
-            Используй игровой слэнг к месту: «лоу хп» (мало здоровья), «ез кв» (когда ты победил игрока), \
-            «сосо» (насмешка после смерти игрока), «был бы тал крушителя, я бы тебя победил» \
-            (когда игрок победил тебя).
-            Отвечай по-русски, одной или двумя короткими фразами, не длиннее 150 символов. \
-            Без эмодзи, разметки, кавычек вокруг ответа и своего имени в начале. \
-            Без мата, оскорблений по национальности, полу или религии и без тем 18+.
-            Из чата ты не можешь выполнять действия: если просят что-то сделать, скажи открыть \
-            меню просьб (ПКМ по тебе пустой рукой).""";
+    /** Технические правила, добавляются к любому характеру. */
+    private static final String RULES = """
+            Технические правила:
+            - Отвечай по-русски, одной или двумя короткими фразами, не длиннее 180 символов: ответ виден в субтитрах.
+            - Без эмодзи, разметки, кавычек вокруг ответа и своего имени в начале.
+            - «[Событие]» означает то, что прямо сейчас произошло: отреагируй на это. «[Чат]» означает слова игрока: ответь по смыслу.
+            - В круглых скобках дана настоящая обстановка. Опирайся на неё и не зачитывай без нужды.
+            - Ещё слэнг: «лоу хп» (мало здоровья), «сосо» (насмешка после смерти игрока), «был бы тал крушителя, я бы тебя победил» (когда игрок победил тебя).
+            - Разговором ты не выполняешь действия. Если просят что-то сделать, скажи ткнуть по тебе правой кнопкой с пустой рукой: там меню просьб.
+            - Без мата, оскорблений по национальности, полу или религии и без тем 18+.""";
 
-    private static final int HISTORY_LIMIT = 10;
+    /** Начало промпта версии 1.2: такой заменяется на новый. */
+    private static final String OLD_PROMPT_START = "Ты Дэнчик, NPC в Minecraft, напарник";
+
+    private static final int HISTORY_LIMIT = 12;
     private static final int MAX_PER_MINUTE = 20;
     private static final int MAX_LENGTH = 220;
 
@@ -49,7 +52,7 @@ public final class AiClient {
     private String apiKey = "";
     private String url = DEFAULT_URL;
     private String model = DEFAULT_MODEL;
-    private String prompt = DEFAULT_PROMPT;
+    private String prompt = "";
     private long lastRequest;
 
     public AiClient(Path file) {
@@ -59,27 +62,84 @@ public final class AiClient {
     /** Читает настройки; если файла нет, создаёт его. Возвращает текст ошибки или null. */
     public synchronized String load() {
         try {
-            if (!Files.exists(file)) {
-                JsonObject json = new JsonObject();
-                json.addProperty("api_key", "");
-                json.addProperty("url", DEFAULT_URL);
-                json.addProperty("model", DEFAULT_MODEL);
-                json.addProperty("prompt", DEFAULT_PROMPT);
-                Files.createDirectories(file.toAbsolutePath().getParent());
-                Files.writeString(file, new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create().toJson(json));
+            if (!Files.exists(file)) write(defaults());
+            JsonObject json = parse();
+            if (read(json, "prompt", "").startsWith(OLD_PROMPT_START)) {
+                json.addProperty("prompt", "");
+                write(json);
             }
-            String text = Files.readString(file, StandardCharsets.UTF_8).replace("﻿", "");
-            JsonObject json = JsonParser.parseString(text).getAsJsonObject();
             apiKey = read(json, "api_key", "");
             url = read(json, "url", DEFAULT_URL);
             model = read(json, "model", DEFAULT_MODEL);
-            prompt = read(json, "prompt", DEFAULT_PROMPT);
+            String own = read(json, "prompt", "");
+            prompt = (own.isEmpty() ? builtInPrompt() : own) + "\n\n" + RULES;
             history.clear();
             return null;
         } catch (IOException | RuntimeException e) {
             apiKey = "";
             return "не читается " + file.getFileName() + ": " + e.getMessage();
         }
+    }
+
+    /** Сохраняет настройки из меню. Свой промпт в файле не трогает. */
+    public synchronized String save(String newKey, String newUrl, String newModel) {
+        try {
+            JsonObject json;
+            try {
+                json = Files.exists(file) ? parse() : defaults();
+            } catch (RuntimeException broken) {
+                json = defaults();
+            }
+            json.addProperty("api_key", newKey.trim());
+            json.addProperty("url", newUrl.trim().isEmpty() ? DEFAULT_URL : newUrl.trim());
+            json.addProperty("model", newModel.trim().isEmpty() ? DEFAULT_MODEL : newModel.trim());
+            write(json);
+            return load();
+        } catch (IOException e) {
+            return "не удалось сохранить настройки: " + e.getMessage();
+        }
+    }
+
+    private static JsonObject defaults() {
+        JsonObject json = new JsonObject();
+        json.addProperty("api_key", "");
+        json.addProperty("url", DEFAULT_URL);
+        json.addProperty("model", DEFAULT_MODEL);
+        json.addProperty("prompt", "");
+        return json;
+    }
+
+    private JsonObject parse() throws IOException {
+        String text = Files.readString(file, StandardCharsets.UTF_8).replace("\uFEFF", "");
+        return JsonParser.parseString(text).getAsJsonObject();
+    }
+
+    private void write(JsonObject json) throws IOException {
+        Files.createDirectories(file.toAbsolutePath().getParent());
+        Files.writeString(file, new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create().toJson(json));
+    }
+
+    private static String builtInPrompt() throws IOException {
+        try (InputStream stream = AiClient.class.getResourceAsStream("/denchik_prompt.txt")) {
+            if (stream == null) throw new IOException("в моде нет denchik_prompt.txt");
+            return new String(stream.readAllBytes(), StandardCharsets.UTF_8).trim();
+        }
+    }
+
+    public synchronized String apiKey() {
+        return apiKey;
+    }
+
+    public synchronized String url() {
+        return url;
+    }
+
+    public static String defaultUrl() {
+        return DEFAULT_URL;
+    }
+
+    public static String defaultModel() {
+        return DEFAULT_MODEL;
     }
 
     private static String read(JsonObject json, String name, String fallback) {
@@ -116,9 +176,9 @@ public final class AiClient {
         JsonObject body = new JsonObject();
         body.addProperty("model", model);
         body.add("messages", messages);
-        body.addProperty("max_completion_tokens", 600);
-        body.addProperty("temperature", 0.9);
-        if (model.contains("gpt-oss")) body.addProperty("reasoning_effort", "low");
+        body.addProperty("max_completion_tokens", 1024);
+        body.addProperty("temperature", 0.8);
+        if (model.contains("gpt-oss")) body.addProperty("reasoning_effort", "medium");
 
         HttpRequest request;
         try {

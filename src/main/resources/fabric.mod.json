@@ -7,12 +7,15 @@
   "environment": "*",
   "entrypoints": {
     "main": ["com.denchik.DenchikMod"],
-    "client": ["com.denchik.client.DenchikClient"]
+    "client": ["com.denchik.client.DenchikClient"],
+    "modmenu": ["com.denchik.client.ModMenuIntegration"]
   },
   "depends": {
     "fabricloader": ">=0.19.0",
     "minecraft": "~26.3",
     "java": ">=25",
-    "fabric-api": "*"
+    "fabric-api": "*",
+    "cloth-config": "*",
+    "modmenu": "*"
   }
 }

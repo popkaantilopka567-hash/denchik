@@ -122,7 +122,7 @@ public class DenchikEntity extends PathfinderMob {
             return;
         }
         CompletableFuture<String> answer = DenchikMod.AI.ask("[Событие] " + Events.describe(lines) + detail
-                + " " + stateForAi(), Events.isMinor(lines) ? 8000 : 0);
+                + " " + stateForAi(), Events.isMinor(lines) ? 20000 : 0);
         if (answer == null) {
             if (!Events.isMinor(lines)) sayText(fallback);
             return;
@@ -136,7 +136,7 @@ public class DenchikEntity extends PathfinderMob {
     public void chat(ServerPlayer player, String message) {
         if (!(level() instanceof ServerLevel level) || !DenchikMod.AI.enabled()) return;
         CompletableFuture<String> answer = DenchikMod.AI.ask("[Чат] " + player.getName().getString()
-                + " говорит: " + message + " " + stateForAi(), 2000);
+                + " говорит: " + message + " " + stateForAi() + " " + playerForAi(player), 2000);
         if (answer == null) {
             sayText("Не тараторь, дай подумать.");
             return;
@@ -155,9 +155,20 @@ public class DenchikEntity extends PathfinderMob {
     }
 
     private String stateForAi() {
-        ItemStack hand = getMainHandItem();
-        return "(Твоё состояние: " + status() + " В руке: "
-                + (hand.isEmpty() ? "ничего" : hand.getHoverName().getString()) + ".)";
+        String place = level().dimension() == Level.NETHER ? "незер"
+                : level().dimension() == Level.END ? "энд"
+                : level().isDarkOutside() ? "верхний мир, темно" : "верхний мир, светло";
+        return "(Твоё состояние: " + status() + " В руке: " + itemName(getMainHandItem())
+                + ". Где вы: " + place + ".)";
+    }
+
+    private static String playerForAi(Player player) {
+        return "(У игрока в руке: " + itemName(player.getMainHandItem()) + ", здоровье "
+                + (int) player.getHealth() + "/" + (int) player.getMaxHealth() + ".)";
+    }
+
+    private static String itemName(ItemStack stack) {
+        return stack.isEmpty() ? "ничего" : stack.getHoverName().getString();
     }
 
     /** То же, но не чаще, чем раз в cooldown тиков. */
@@ -801,7 +812,7 @@ public class DenchikEntity extends PathfinderMob {
         } else if (isWeapon(held)) {
             ItemStack weapon = held.copyWithCount(1);
             if (!player.hasInfiniteMaterials()) held.shrink(1);
-            say(Phrases.GIFT);
+            sayEvent(Phrases.GIFT, "");
             equip(weapon);
         }
         return InteractionResult.SUCCESS;
