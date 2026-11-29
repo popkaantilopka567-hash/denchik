@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
@@ -12,6 +13,7 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
@@ -107,9 +109,55 @@ public class DenchikEntity extends PathfinderMob {
 
     // ---------- Речь ----------
 
-    /** Сказать случайную фразу игрокам в радиусе 48 блоков. */
+    /** Отреагировать на событие: фразу придумывает нейросеть, без неё берётся готовая. */
     public void say(String[] lines) {
-        sayText(pick(lines));
+        sayEvent(lines, "");
+    }
+
+    private void sayEvent(String[] lines, String detail) {
+        if (!(level() instanceof ServerLevel level)) return;
+        String fallback = pick(lines) + detail;
+        if (!DenchikMod.AI.enabled()) {
+            sayText(fallback);
+            return;
+        }
+        CompletableFuture<String> answer = DenchikMod.AI.ask("[Событие] " + Events.describe(lines) + detail
+                + " " + stateForAi(), Events.isMinor(lines) ? 8000 : 0);
+        if (answer == null) {
+            if (!Events.isMinor(lines)) sayText(fallback);
+            return;
+        }
+        MinecraftServer server = level.getServer();
+        answer.whenComplete((text, error) ->
+                server.execute(() -> sayText(error == null ? text : fallback)));
+    }
+
+    /** Ответить игроку, который написал в чат. */
+    public void chat(ServerPlayer player, String message) {
+        if (!(level() instanceof ServerLevel level) || !DenchikMod.AI.enabled()) return;
+        CompletableFuture<String> answer = DenchikMod.AI.ask("[Чат] " + player.getName().getString()
+                + " говорит: " + message + " " + stateForAi(), 2000);
+        if (answer == null) {
+            sayText("Не тараторь, дай подумать.");
+            return;
+        }
+        MinecraftServer server = level.getServer();
+        answer.whenComplete((text, error) -> server.execute(() -> {
+            if (error == null) {
+                sayText(text);
+            } else {
+                Throwable cause = error.getCause() == null ? error : error.getCause();
+                DenchikMod.LOGGER.warn("Ошибка нейросети: {}", cause.toString());
+                String reason = cause.getMessage() != null ? cause.getMessage() : "нет связи с сервисом";
+                player.sendSystemMessage(Component.literal("[Дэнчик ИИ] " + reason));
+            }
+        }));
+    }
+
+    private String stateForAi() {
+        ItemStack hand = getMainHandItem();
+        return "(Твоё состояние: " + status() + " В руке: "
+                + (hand.isEmpty() ? "ничего" : hand.getHoverName().getString()) + ".)";
     }
 
     /** То же, но не чаще, чем раз в cooldown тиков. */
@@ -493,7 +541,7 @@ public class DenchikEntity extends PathfinderMob {
         if (taken.isEmpty()) {
             say(Phrases.CHEST_EMPTY);
         } else {
-            sayText(pick(Phrases.CHEST_TAKE) + String.join(", ", taken));
+            sayEvent(Phrases.CHEST_TAKE, String.join(", ", taken));
         }
         giveUp(level); // не проверять этот сундук снова пару минут
     }

@@ -2,12 +2,16 @@ package com.denchik;
 
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
@@ -22,18 +26,25 @@ import net.minecraft.commands.Commands;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class DenchikMod implements ModInitializer {
     public static final String ID = "denchik";
     public static EntityType<DenchikEntity> DENCHIK;
+    public static final Logger LOGGER = LoggerFactory.getLogger(ID);
+    public static final AiClient AI = new AiClient(
+            FabricLoader.getInstance().getConfigDir().resolve("denchik.json"));
 
     /** Игроки, к которым Дэнчик скоро придёт (мир должен успеть прогрузиться). */
     private final Map<UUID, Integer> arriving = new HashMap<>();
@@ -72,6 +83,21 @@ public class DenchikMod implements ModInitializer {
             }
         });
 
+        String configError = AI.load();
+        if (configError != null) LOGGER.warn(configError);
+
+        // сообщения в чате уходят нейросети, если Дэнчик рядом
+        ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
+            String text = message.signedContent();
+            String lower = text.toLowerCase(Locale.ROOT);
+            boolean named = lower.contains("дэнчик") || lower.contains("денчик") || lower.contains("данил");
+            ServerLevel level = (ServerLevel) sender.level();
+            // когда на сервере несколько игроков, отвечает только на обращение по имени
+            if (!named && level.getServer().getPlayerList().getPlayers().size() > 1) return;
+            DenchikEntity denchik = nearest(sender);
+            if (denchik != null) denchik.chat(sender, text);
+        });
+
         // ПКМ по блоку после просьбы «Сломай блок»
         UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
             if (level.isClientSide() || hand != InteractionHand.MAIN_HAND) return InteractionResult.PASS;
@@ -87,8 +113,20 @@ public class DenchikMod implements ModInitializer {
             if (!(entity instanceof ServerPlayer player)) return;
             if (Companion.current(((ServerLevel) player.level()).getServer()) == null) return;
             String[] lines = source.getEntity() instanceof DenchikEntity ? Phrases.EZ : Phrases.SOSO;
-            String line = lines[player.getRandom().nextInt(lines.length)];
-            ServerPlayNetworking.send(player, new SubtitlePayload(line));
+            String fallback = lines[player.getRandom().nextInt(lines.length)];
+            CompletableFuture<String> answer = AI.ask("[Событие] " + Events.describe(lines), 0);
+            if (answer == null) {
+                ServerPlayNetworking.send(player, new SubtitlePayload(fallback));
+                return;
+            }
+            MinecraftServer server = ((ServerLevel) player.level()).getServer();
+            UUID playerId = player.getUUID();
+            answer.whenComplete((text, error) -> server.execute(() -> {
+                ServerPlayer target = server.getPlayerList().getPlayer(playerId);
+                if (target != null) {
+                    ServerPlayNetworking.send(target, new SubtitlePayload(error == null ? text : fallback));
+                }
+            }));
         });
 
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
@@ -102,20 +140,33 @@ public class DenchikMod implements ModInitializer {
                         Companion.bring(ctx.getSource().getPlayerOrException());
                         return 1;
                     }))
+                    .then(Commands.literal("reload").executes(ctx -> {
+                        String error = AI.load();
+                        String result = error != null ? "Ошибка: " + error
+                                : AI.enabled() ? "ИИ включён, модель " + AI.model()
+                                : "ИИ выключен: впишите api_key в config/denchik.json";
+                        ctx.getSource().sendSuccess(() -> Component.literal("[Дэнчик] " + result), false);
+                        return 1;
+                    }))
                     .then(ask));
         });
     }
 
     private static int ask(CommandSourceStack source, Request request) throws CommandSyntaxException {
         ServerPlayer player = source.getPlayerOrException();
+        DenchikEntity nearest = nearest(player);
+        if (nearest == null) return 0;
+        nearest.request(player, request);
+        return 1;
+    }
+
+    private static DenchikEntity nearest(ServerPlayer player) {
         ServerLevel level = (ServerLevel) player.level();
         DenchikEntity nearest = null;
         for (DenchikEntity denchik : level.getEntitiesOfClass(DenchikEntity.class,
                 player.getBoundingBox().inflate(32.0), DenchikEntity::isAlive)) {
             if (nearest == null || denchik.distanceToSqr(player) < nearest.distanceToSqr(player)) nearest = denchik;
         }
-        if (nearest == null) return 0;
-        nearest.request(player, request);
-        return 1;
+        return nearest;
     }
 }
