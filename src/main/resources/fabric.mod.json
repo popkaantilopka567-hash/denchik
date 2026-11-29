@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "denchik",
+  "version": "${version}",
+  "name": "Дэнчик",
+  "description": "NPC Дэнчик: говорит, боится, дерётся, копает и лазит по сундукам.",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.denchik.DenchikMod"],
+    "client": ["com.denchik.client.DenchikClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.19.0",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
