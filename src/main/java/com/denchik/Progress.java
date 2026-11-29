@@ -7,7 +7,7 @@ import java.nio.file.Path;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.storage.LevelResource;
 
-/** Развитие Дэнчика: опыт и кирка. Хранится в мире и не пропадает после смерти. */
+/** Развитие Дэнчика: опыт, кирка и отношение к игроку. Хранится в мире и не пропадает после смерти. */
 public final class Progress {
     private Progress() {}
 
@@ -16,6 +16,7 @@ public final class Progress {
     private static MinecraftServer loadedFor;
     private static int xp;
     private static int pickaxe;
+    private static int friendship;
 
     private static Path file(MinecraftServer server) {
         return server.getWorldPath(LevelResource.ROOT).resolve("denchik-progress.txt");
@@ -26,11 +27,13 @@ public final class Progress {
         loadedFor = server;
         xp = 0;
         pickaxe = 0;
+        friendship = 0;
         try {
             if (Files.exists(file(server))) {
                 String[] parts = Files.readString(file(server)).trim().split(" ");
                 xp = Integer.parseInt(parts[0]);
                 pickaxe = Integer.parseInt(parts[1]);
+                if (parts.length > 2) friendship = Integer.parseInt(parts[2]);
             }
         } catch (IOException | RuntimeException e) {
             DenchikMod.LOGGER.warn("Не прочитан прогресс Дэнчика: {}", e.toString());
@@ -39,7 +42,7 @@ public final class Progress {
 
     private static void save(MinecraftServer server) {
         try {
-            Files.writeString(file(server), xp + " " + pickaxe);
+            Files.writeString(file(server), xp + " " + pickaxe + " " + friendship);
         } catch (IOException e) {
             DenchikMod.LOGGER.warn("Не сохранён прогресс Дэнчика: {}", e.toString());
         }
@@ -71,6 +74,18 @@ public final class Progress {
     public static void setPickaxe(MinecraftServer server, int tier) {
         load(server);
         pickaxe = tier;
+        save(server);
+    }
+
+    /** Отношение к игроку: от -30 (враг) до 60 (друг). */
+    public static int friendship(MinecraftServer server) {
+        load(server);
+        return friendship;
+    }
+
+    public static void addFriendship(MinecraftServer server, int amount) {
+        load(server);
+        friendship = Math.max(-30, Math.min(60, friendship + amount));
         save(server);
     }
 }

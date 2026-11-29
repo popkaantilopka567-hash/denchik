@@ -167,10 +167,10 @@ public final class WorldWatcher {
             if (state.talkAt != 0) {
                 DenchikEntity denchik = DenchikMod.nearest(player);
                 if (denchik != null) {
-                    DenchikMod.tell(player, null, "[Инициатива] Сам начни разговор: задай вопрос, предложи план или расскажи историю.", 30_000);
+                    DenchikMod.tell(player, null, "[Инициатива] Если есть повод, сам начни разговор на новую тему.", 30_000);
                 }
             }
-            state.talkAt = now + ThreadLocalRandom.current().nextLong(240_000, 420_000);
+            state.talkAt = now + ThreadLocalRandom.current().nextLong(360_000, 600_000);
         }
     }
 

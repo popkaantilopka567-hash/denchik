@@ -26,15 +26,13 @@ import com.google.gson.JsonParser;
 public final class AiClient {
     private static final String DEFAULT_URL = "https://api.groq.com/openai/v1/chat/completions";
     private static final String DEFAULT_MODEL = "openai/gpt-oss-120b";
-    /** Технические правила, добавляются к любому характеру. */
+    /** Только технические правила: характер целиком задаётся в denchik_prompt.txt. */
     private static final String RULES = """
-            Технические правила:
-            - Отвечай по-русски. Обычно одна-две фразы; если разговор требует, можно подробнее, но не длиннее 350 символов: ответ виден в субтитрах.
-            - Без эмодзи, разметки, кавычек вокруг ответа и своего имени в начале.
-            - «[Событие]» означает то, что прямо сейчас произошло: отреагируй на это. «[Чат]» означает слова игрока: ответь по смыслу. «[Инициатива]» означает, что ты сам начинаешь разговор.
-            - В круглых скобках дана настоящая обстановка. Опирайся на неё и не зачитывай без нужды.
-            - Ещё слэнг: «лоу хп» (мало здоровья), «сосо» (насмешка после смерти игрока), «был бы тал крушителя, я бы тебя победил» (когда игрок победил тебя).
-            - Разговором ты не выполняешь действия. Если просят что-то сделать, скажи ткнуть по тебе правой кнопкой с пустой рукой: там меню просьб.
+            ТЕХНИЧЕСКИЕ ПРАВИЛА ИГРЫ:
+            - Ответ виден в субтитрах: без эмодзи, разметки, кавычек вокруг ответа и своего имени в начале, не длиннее 350 символов.
+            - «[Событие]» означает то, что прямо сейчас произошло: отреагируй. «[Чат]» означает слова игрока. «[Инициатива]» означает, что ты можешь сам начать разговор.
+            - В круглых скобках дана актуальная информация о мире. Это факты. Используй только то, что относится к разговору, и не перечисляй всё подряд.
+            - Разговором ты не выполняешь действия. Действия игрок выбирает в меню: ПКМ по тебе пустой рукой.
             - Без мата, оскорблений по национальности, полу или религии и без тем 18+.""";
 
     /** Начало промпта версии 1.2: такой заменяется на новый. */
@@ -55,8 +53,6 @@ public final class AiClient {
     private String url = DEFAULT_URL;
     private String model = DEFAULT_MODEL;
     private String prompt = "";
-    /** Запасной короткий промпт, если полный не проходит по лимиту. */
-    private String shortPrompt = "";
     private long lastRequest;
 
     public AiClient(Path file) {
@@ -76,14 +72,7 @@ public final class AiClient {
             url = read(json, "url", DEFAULT_URL);
             model = read(json, "model", DEFAULT_MODEL);
             String own = read(json, "prompt", "");
-            if (own.isEmpty()) {
-                String character = resource("denchik_prompt.txt");
-                prompt = character + "\n\n" + resource("denchik_mind.txt") + "\n\n" + RULES;
-                shortPrompt = character + "\n\n" + RULES;
-            } else {
-                prompt = own + "\n\n" + RULES;
-                shortPrompt = prompt;
-            }
+            prompt = (own.isEmpty() ? resource("denchik_prompt.txt") : own) + "\n\n" + RULES;
             return null;
         } catch (IOException | RuntimeException e) {
             apiKey = "";
@@ -190,7 +179,7 @@ public final class AiClient {
         HttpRequest smaller;
         try {
             request = request(prompt, true, full, talk);
-            smaller = request(shortPrompt, false, full, talk);
+            smaller = request(prompt, false, full, talk);
         } catch (IllegalArgumentException e) {
             return CompletableFuture.failedFuture(new IOException("неверный url или api_key в настройках"));
         }
@@ -198,7 +187,7 @@ public final class AiClient {
         recent.addLast(now);
 
         return send(request)
-                // 413: запрос не влез в лимит, повторяем без истории и с коротким промптом
+                // 413: запрос не влез в лимит, повторяем без истории
                 .thenCompose(response -> response.statusCode() == 413
                         ? send(smaller) : CompletableFuture.completedFuture(response))
                 .thenApply(response -> {

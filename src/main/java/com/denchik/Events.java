@@ -8,6 +8,21 @@ public final class Events {
     private Events() {}
 
     private static final Map<String[], String> TEXT = Map.ofEntries(
+            Map.entry(Phrases.HELLO, "Игрок поздоровался с тобой через меню."),
+            Map.entry(Phrases.HIGHFIVE, "Игрок попросил дать пять, и ты дал."),
+            Map.entry(Phrases.NO_HIGHFIVE, "Игрок просит дать пять, а ты на него в обиде и отказываешь."),
+            Map.entry(Phrases.TOO_FAR, "Игрок хочет дать пять, но стоит слишком далеко."),
+            Map.entry(Phrases.SHARE, "Ты отдаёшь игроку свою еду: "),
+            Map.entry(Phrases.GREEDY, "Игрок просит еду, но вы не настолько дружите: откажи."),
+            Map.entry(Phrases.NO_FOOD, "Игрок просит еду, а у тебя её нет."),
+            Map.entry(Phrases.RATE, "Игрок просит оценить его снаряжение (оно в информации об игроке)."),
+            Map.entry(Phrases.ADVICE, "Игрок просит дельный совет с учётом того, где вы сейчас и что у него есть."),
+            Map.entry(Phrases.RPS_WIN, "Камень-ножницы-бумага, ты выиграл. "),
+            Map.entry(Phrases.RPS_LOSE, "Камень-ножницы-бумага, ты проиграл. "),
+            Map.entry(Phrases.RPS_DRAW, "Камень-ножницы-бумага, ничья. "),
+            Map.entry(Phrases.SHOW_ITEM, "Игрок показывает тебе предмет (не дарит): "),
+            Map.entry(Phrases.CROUCH, "Игрок несколько раз присел перед тобой."),
+            Map.entry(Phrases.STARE, "Игрок долго и молча на тебя смотрит."),
             Map.entry(Phrases.LEVEL_UP, "Ты получил новый уровень."),
             Map.entry(Phrases.CRAFT, "Ты сам скрафтил вещь, похвастайся: "),
             Map.entry(Phrases.MATERIAL, "Игрок подарил тебе ресурсы: "),

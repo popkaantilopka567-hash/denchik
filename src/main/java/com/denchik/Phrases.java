@@ -65,4 +65,20 @@ public final class Phrases {
     public static final String[] SAW_KILL = {"Жителей-то за что?", "Ты совсем уже? Мирных не трогают."};
     public static final String[] SAW_SLEEP = {"Спать? Ну дрыхни.", "Только не храпи."};
     public static final String[] SAW_STORM = {"Гроза. Сейчас шарахнет.", "Молнии. Держись от меня подальше, магнит."};
+
+    public static final String[] HELLO = {"Ну привет.", "Здарова. Чего хотел?", "Виделись уже."};
+    public static final String[] HIGHFIVE = {"Держи пять. Только быстро.", "Хлоп. Доволен?"};
+    public static final String[] NO_HIGHFIVE = {"Руку убери. Не заслужил.", "Не-а. Сначала веди себя нормально."};
+    public static final String[] TOO_FAR = {"Подойди ближе, у меня не телескопические руки.", "Далековато стоишь."};
+    public static final String[] SHARE = {"Держи. Это не благотворительность.", "На, ешь. Запомни мою доброту: "};
+    public static final String[] GREEDY = {"Еду? Тебе? Мы не настолько дружим.", "Сначала сам чем-нибудь поделись."};
+    public static final String[] NO_FOOD = {"У самого пусто.", "Еды нет. Сходи нафарми."};
+    public static final String[] RATE = {"Шмот так себе, если честно.", "Бывало и хуже. Но редко."};
+    public static final String[] ADVICE = {"Совет: не копай прямо под себя.", "Бери факелы, пригодятся.", "Не клади все ресы в один сундук."};
+    public static final String[] RPS_WIN = {"Я выиграл. Кто бы сомневался.", "Моя победа."};
+    public static final String[] RPS_LOSE = {"Ладно, этот раунд твой.", "Повезло тебе."};
+    public static final String[] RPS_DRAW = {"Ничья. Давай ещё.", "Одно и то же. Мысли читаешь?"};
+    public static final String[] SHOW_ITEM = {"И что мне с этим делать? ", "Ну, вижу. "};
+    public static final String[] CROUCH = {"Чё ты приседаешь, зарядка?", "Кланяешься? Правильно."};
+    public static final String[] STARE = {"Чё уставился?", "Дырку протрёшь."};
 }

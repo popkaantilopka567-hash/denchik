@@ -15,7 +15,9 @@ public final class Subtitles {
 
     /** Букв за тик (20 тиков в секунде). */
     private static final float SPEED = 1.3f;
-    private static final int MAX_WIDTH = 320;
+    private static final int MAX_WIDTH = 300;
+    /** Размер окна субтитров относительно обычного интерфейса. */
+    private static final float SCALE = 0.75f;
     /** Длительность появления и исчезновения, мс. */
     private static final long ANIMATION = 250;
 
@@ -88,16 +90,15 @@ public final class Subtitles {
         Font font = client.font;
         int screenWidth = client.getWindow().getGuiScaledWidth();
         int screenHeight = client.getWindow().getGuiScaledHeight();
-        int maxWidth = Math.min(MAX_WIDTH, screenWidth - 40);
+        int maxWidth = Math.min(MAX_WIDTH, (int) ((screenWidth - 40) / SCALE));
 
         // строки считаем по полному тексту, чтобы слова не прыгали во время печати
         List<String> lines = wrap(font, text, maxWidth);
         int widest = font.width("Дэнчик");
         for (String line : lines) widest = Math.max(widest, font.width(line));
 
-        int boxWidth = widest + 16;
-        int boxHeight = 22 + lines.size() * 10;
-        int x = (screenWidth - boxWidth) / 2;
+        int boxWidth = widest + 12;
+        int boxHeight = 19 + lines.size() * 10;
 
         // 0 окно скрыто, 1 полностью видно
         long now = System.currentTimeMillis();
@@ -107,21 +108,29 @@ public final class Subtitles {
         shown = Math.max(0.0f, Math.min(1.0f, shown));
         float eased = 1.0f - (1.0f - shown) * (1.0f - shown) * (1.0f - shown);
         // выезжает снизу и проявляется, при исчезновении наоборот
-        int y = screenHeight - 68 - boxHeight + Math.round((1.0f - eased) * 18);
+        float bottom = screenHeight - 62 + (1.0f - eased) * 14;
         // совсем прозрачный текст игра рисует непрозрачным, поэтому такой кадр пропускаем
         if (eased < 0.05f) return;
 
+        // дальше координаты считаются от середины нижнего края окна
+        graphics.pose().pushMatrix();
+        graphics.pose().translate(screenWidth / 2.0f, bottom);
+        graphics.pose().scale(SCALE, SCALE);
+        int x = -boxWidth / 2;
+        int y = -boxHeight;
+
         graphics.fill(x, y, x + boxWidth, y + boxHeight, fade(0xB0101010, eased));
-        graphics.text(font, "Дэнчик", x + 8, y + 6, fade(0xFFFFD54A, eased), true);
+        graphics.text(font, "Дэнчик", x + 6, y + 5, fade(0xFFFFD54A, eased), true);
 
         int left = (int) typed;
-        int lineY = y + 18;
+        int lineY = y + 16;
         for (String line : lines) {
             if (left <= 0) break;
-            graphics.text(font, line.substring(0, Math.min(left, line.length())), x + 8, lineY, fade(0xFFFFFFFF, eased), true);
+            graphics.text(font, line.substring(0, Math.min(left, line.length())), x + 6, lineY, fade(0xFFFFFFFF, eased), true);
             left -= line.length() + 1;
             lineY += 10;
         }
+        graphics.pose().popMatrix();
     }
 
     private static int fade(int color, float amount) {
