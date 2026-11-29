@@ -10,6 +10,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -48,7 +49,7 @@ import net.minecraft.world.level.storage.ValueOutput;
 import net.minecraft.world.phys.Vec3;
 
 public class DenchikEntity extends PathfinderMob {
-    private enum Task { IDLE, MINE, CHEST }
+    private enum Task { IDLE, MINE, CHEST, BREAK, GIVE, AWAY }
 
     private static final int SEARCH_RADIUS = 8;
 
@@ -69,6 +70,13 @@ public class DenchikEntity extends PathfinderMob {
     private UUID leader;
     private Monster enemy;
     private boolean wasNight;
+    private boolean guard;
+    private boolean refused;
+    private UUID breakAsker;
+    private int breakAskedUntil;
+
+    /** Клиент подставляет сюда открытие меню просьб. */
+    public static Runnable menuOpener = () -> {};
 
     public DenchikEntity(EntityType<? extends DenchikEntity> type, Level level) {
         super(type, level);
@@ -117,10 +125,10 @@ public class DenchikEntity extends PathfinderMob {
 
     private void sayText(String text) {
         if (!(level() instanceof ServerLevel server)) return;
-        Component message = Component.literal("§e<Дэнчик> §f" + text);
+        SubtitlePayload message = new SubtitlePayload(text);
         for (ServerPlayer player : server.players()) {
             if (player.distanceToSqr(this) < 48 * 48) {
-                player.sendSystemMessage(message);
+                ServerPlayNetworking.send(player, message);
             }
         }
     }
@@ -136,8 +144,18 @@ public class DenchikEntity extends PathfinderMob {
         if (hitMemory > 0 && --hitMemory == 0) hits = 0;
 
         if (tickCount % 5 != 0) {
-            if (task == Task.MINE) mine(level);
+            if (task == Task.MINE || task == Task.BREAK) mine(level);
             return;
+        }
+
+        // после появления нового Дэнчика старый исчезает и оставляет вещи
+        if (tickCount % 20 == 0) {
+            UUID current = Companion.current(level.getServer());
+            if (current != null && !current.equals(getUUID())) {
+                dropEverything(level);
+                discard();
+                return;
+            }
         }
 
         if (handleAnger(level)) return;
@@ -146,7 +164,8 @@ public class DenchikEntity extends PathfinderMob {
 
         if (leader != null) {
             Player player = level.getPlayerByUUID(leader);
-            if (player != null && distanceToSqr(player) > 12) {
+            double limit = task == Task.IDLE ? 12 : 400;
+            if (player != null && distanceToSqr(player) > limit) {
                 cancelTask(level);
                 getNavigation().moveTo(player, 1.2);
                 return;
@@ -155,7 +174,9 @@ public class DenchikEntity extends PathfinderMob {
 
         switch (task) {
             case IDLE -> idle(level);
-            case MINE -> mine(level);
+            case MINE, BREAK -> mine(level);
+            case GIVE -> give(level);
+            case AWAY -> goAway(level);
             case CHEST -> lootChest(level);
         }
     }
@@ -207,7 +228,7 @@ public class DenchikEntity extends PathfinderMob {
         if (isCreeper(nearest)) {
             say(Phrases.CREEPER, 200);
             flee(nearest);
-        } else if (isWeapon(getMainHandItem()) && getHealth() > 6.0f) {
+        } else if ((guard || isWeapon(getMainHandItem())) && getHealth() > 6.0f) {
             if (enemy == null) say(Phrases.ATTACK, 200);
             enemy = nearest;
             fight(level, nearest);
@@ -295,11 +316,26 @@ public class DenchikEntity extends PathfinderMob {
         if (night && !wasNight) say(Phrases.NIGHT);
         wasNight = night;
 
+        // очень редко (в среднем раз в 10 минут) нападает просто так
+        if (leader == null && getRandom().nextInt(2400) == 0) {
+            Player victim = level.getNearestPlayer(this, 8.0);
+            if (victim != null && !victim.hasInfiniteMaterials() && victim.isAlive()) {
+                angryTime = 20 * 5;
+                offender = victim.getUUID();
+                say(Phrases.RANDOM_ATTACK);
+                return;
+            }
+        }
+
         // примерно раз в несколько секунд Дэнчик придумывает себе занятие
         if (getRandom().nextInt(20) != 0) return;
         ignored.values().removeIf(until -> until < tickCount);
 
         int roll = getRandom().nextInt(10);
+        if (leader != null) {
+            if (roll == 9) say(Phrases.IDLE, 20 * 30);
+            return;
+        }
         if (roll < 3 && (!hasFood() || !isWeapon(getMainHandItem()))) {
             targetPos = findBlock(level, true);
             if (targetPos != null) {
@@ -329,7 +365,7 @@ public class DenchikEntity extends PathfinderMob {
     }
 
     private void cancelTask(ServerLevel level) {
-        if (task == Task.MINE && targetPos != null) {
+        if ((task == Task.MINE || task == Task.BREAK) && targetPos != null) {
             level.destroyBlockProgress(getId(), targetPos, -1);
         }
         task = Task.IDLE;
@@ -380,7 +416,7 @@ public class DenchikEntity extends PathfinderMob {
         double y = targetPos.getY() + 0.5;
         double z = targetPos.getZ() + 0.5;
         getLookControl().setLookAt(x, y, z);
-        if (distanceToSqr(x, y - 1.0, z) < 9.0) {
+        if (distanceToSqr(x, y - 1.0, z) < (task == Task.BREAK ? 20.0 : 9.0)) {
             getNavigation().stop();
             return true;
         }
@@ -392,7 +428,11 @@ public class DenchikEntity extends PathfinderMob {
 
     /** Вызывается каждый тик, пока Дэнчик копает. */
     private void mine(ServerLevel level) {
-        if (targetPos == null || !isMineable(level, targetPos) || ++taskTime > 300) {
+        boolean asked = task == Task.BREAK;
+        boolean valid = targetPos != null
+                && (asked ? !level.isEmptyBlock(targetPos) : isMineable(level, targetPos));
+        if (!valid || ++taskTime > 300) {
+            if (valid) say(Phrases.CANT_REACH, 100);
             giveUp(level);
             return;
         }
@@ -458,6 +498,189 @@ public class DenchikEntity extends PathfinderMob {
         giveUp(level); // не проверять этот сундук снова пару минут
     }
 
+    // ---------- Просьбы ----------
+
+    public void request(ServerPlayer player, Request request) {
+        if (!(level() instanceof ServerLevel level)) return;
+        if (angryTime > 0) {
+            say(Phrases.REFUSE_ANGRY);
+            return;
+        }
+        // иногда вредничает, но со второго раза соглашается
+        boolean chore = request == Request.BREAK || request == Request.MINE
+                || request == Request.DROP || request == Request.GUARD;
+        if (chore && !refused && getRandom().nextInt(8) == 0) {
+            refused = true;
+            say(Phrases.LAZY);
+            return;
+        }
+        refused = false;
+
+        switch (request) {
+            case BREAK -> {
+                breakAsker = player.getUUID();
+                breakAskedUntil = tickCount + 20 * 15;
+                say(Phrases.SHOW_BLOCK);
+            }
+            case MINE -> {
+                cancelTask(level);
+                ignored.clear();
+                targetPos = findBlock(level, false);
+                if (targetPos == null) {
+                    say(Phrases.NOTHING_TO_MINE);
+                    return;
+                }
+                startTask(Task.MINE);
+                say(Phrases.MINE_START);
+            }
+            case DROP -> {
+                if (backpack.stream().allMatch(ItemStack::isEmpty) && getMainHandItem().isEmpty()) {
+                    say(Phrases.NOTHING_TO_GIVE);
+                    return;
+                }
+                cancelTask(level);
+                offender = player.getUUID();
+                startTask(Task.GIVE);
+                say(Phrases.OK);
+            }
+            case AWAY -> {
+                cancelTask(level);
+                leader = null;
+                guard = false;
+                offender = player.getUUID();
+                getNavigation().stop();
+                startTask(Task.AWAY);
+                say(Phrases.AWAY);
+            }
+            case GUARD -> {
+                cancelTask(level);
+                leader = player.getUUID();
+                guard = true;
+                equipWeaponFromBackpack();
+                say(Phrases.GUARD);
+            }
+            case FOLLOW -> {
+                cancelTask(level);
+                leader = player.getUUID();
+                guard = false;
+                say(Phrases.FOLLOW);
+            }
+            case STAY -> {
+                cancelTask(level);
+                leader = null;
+                guard = false;
+                getNavigation().stop();
+                say(Phrases.STAY);
+            }
+            case INFO -> sayText(status());
+        }
+    }
+
+    /** Игрок показал блок после просьбы «Сломай блок». Возвращает true, если клик был для Дэнчика. */
+    public boolean showBlock(Player player, BlockPos pos) {
+        if (!(level() instanceof ServerLevel level) || !player.getUUID().equals(breakAsker)
+                || tickCount > breakAskedUntil) {
+            return false;
+        }
+        breakAsker = null;
+        BlockState state = level.getBlockState(pos);
+        if (state.getDestroySpeed(level, pos) < 0 || level.getBlockEntity(pos) != null || !player.mayBuild()) {
+            say(Phrases.CANT_BREAK);
+        } else if (distanceToSqr(Vec3.atCenterOf(pos)) > 24 * 24) {
+            say(Phrases.CANT_REACH);
+        } else {
+            cancelTask(level);
+            targetPos = pos.immutable();
+            startTask(Task.BREAK);
+            say(Phrases.OK);
+        }
+        return true;
+    }
+
+    private String status() {
+        StringBuilder list = new StringBuilder();
+        for (ItemStack stack : backpack) {
+            if (!stack.isEmpty()) {
+                list.append(' ').append(stack.getHoverName().getString()).append(" x").append(stack.getCount()).append(';');
+            }
+        }
+        return "Хп " + (int) getHealth() + "/" + (int) getMaxHealth() + ". В рюкзаке: "
+                + (list.isEmpty() ? "пусто, как у тебя в голове." : list.toString());
+    }
+
+    private void give(ServerLevel level) {
+        taskTime += 5;
+        Player player = offender == null ? null : level.getPlayerByUUID(offender);
+        if (player == null || taskTime > 300) {
+            cancelTask(level);
+            return;
+        }
+        getLookControl().setLookAt(player, 30.0f, 30.0f);
+        if (distanceToSqr(player) > 6.0) {
+            getNavigation().moveTo(player, 1.2);
+            return;
+        }
+        getNavigation().stop();
+        wave();
+        // сначала рюкзак; оружие отдаёт, только если больше ничего нет
+        boolean any = false;
+        for (int i = 0; i < backpack.size(); i++) {
+            if (!backpack.get(i).isEmpty()) {
+                spawnAtLocation(level, backpack.get(i));
+                backpack.set(i, ItemStack.EMPTY);
+                any = true;
+            }
+        }
+        if (!any && !getMainHandItem().isEmpty()) {
+            spawnAtLocation(level, getMainHandItem().copy());
+            setItemSlot(EquipmentSlot.MAINHAND, ItemStack.EMPTY);
+        }
+        say(Phrases.GIVE);
+        cancelTask(level);
+        // отходит, чтобы не подобрать всё обратно и не мешать
+        startTask(Task.AWAY);
+        taskTime = 60;
+    }
+
+    private void goAway(ServerLevel level) {
+        taskTime += 5;
+        Player player = offender == null ? null : level.getPlayerByUUID(offender);
+        if (player == null || taskTime > 100) {
+            cancelTask(level);
+            return;
+        }
+        flee(player);
+    }
+
+    /** Сбрасывает текущие дела, например перед телепортом к игроку. */
+    public void reset() {
+        if (level() instanceof ServerLevel level) cancelTask(level);
+        calmDown();
+        enemy = null;
+    }
+
+    /** Забирает вещи у старого Дэнчика из другого измерения. */
+    public void takeOver(DenchikEntity old) {
+        for (int i = 0; i < backpack.size(); i++) {
+            backpack.set(i, old.backpack.get(i).copy());
+            old.backpack.set(i, ItemStack.EMPTY);
+        }
+        setItemSlot(EquipmentSlot.MAINHAND, old.getMainHandItem().copy());
+        old.setItemSlot(EquipmentSlot.MAINHAND, ItemStack.EMPTY);
+        hunger = old.hunger;
+    }
+
+    private void dropEverything(ServerLevel level) {
+        for (int i = 0; i < backpack.size(); i++) {
+            if (!backpack.get(i).isEmpty()) spawnAtLocation(level, backpack.get(i));
+            backpack.set(i, ItemStack.EMPTY);
+        }
+        if (!getMainHandItem().isEmpty()) {
+            spawnAtLocation(level, getMainHandItem().copy());
+            setItemSlot(EquipmentSlot.MAINHAND, ItemStack.EMPTY);
+        }
+    }
+
     // ---------- Вещи ----------
 
     private static boolean isWeapon(ItemStack stack) {
@@ -511,9 +734,12 @@ public class DenchikEntity extends PathfinderMob {
     @Override
     protected InteractionResult mobInteract(Player player, InteractionHand hand) {
         if (hand != InteractionHand.MAIN_HAND) return InteractionResult.PASS;
-        if (level().isClientSide()) return InteractionResult.SUCCESS;
-
         ItemStack held = player.getItemInHand(hand);
+        if (level().isClientSide()) {
+            if (held.isEmpty()) menuOpener.run();
+            return InteractionResult.SUCCESS;
+        }
+
         if (isFood(held)) {
             ItemStack food = held.copyWithCount(1);
             if (!player.hasInfiniteMaterials()) held.shrink(1);
@@ -529,22 +755,6 @@ public class DenchikEntity extends PathfinderMob {
             if (!player.hasInfiniteMaterials()) held.shrink(1);
             say(Phrases.GIFT);
             equip(weapon);
-        } else if (player.isShiftKeyDown()) {
-            long items = backpack.stream().filter(s -> !s.isEmpty()).count();
-            StringBuilder list = new StringBuilder();
-            for (ItemStack stack : backpack) {
-                if (!stack.isEmpty()) {
-                    list.append(' ').append(stack.getHoverName().getString()).append(" x").append(stack.getCount()).append(';');
-                }
-            }
-            sayText("Здоровье " + (int) getHealth() + "/" + (int) getMaxHealth() + ". В рюкзаке: "
-                    + (items == 0 ? "пусто." : list.toString()));
-        } else if (player.getUUID().equals(leader)) {
-            leader = null;
-            say(Phrases.STAY);
-        } else {
-            leader = player.getUUID();
-            say(Phrases.FOLLOW);
         }
         return InteractionResult.SUCCESS;
     }
@@ -555,6 +765,7 @@ public class DenchikEntity extends PathfinderMob {
         if (!hurt || !isAlive()) return hurt;
 
         cancelTask(level);
+        if (getHealth() <= 6.0f) say(Phrases.LOW_HP, 200);
         if (source.getEntity() instanceof Player player) {
             hits++;
             hitMemory = 20 * 15;
@@ -589,15 +800,11 @@ public class DenchikEntity extends PathfinderMob {
     @Override
     public void die(DamageSource source) {
         if (level() instanceof ServerLevel server && !isRemoved()) {
-            say(Phrases.DEATH);
-            if (task == Task.MINE && targetPos != null) server.destroyBlockProgress(getId(), targetPos, -1);
-            for (int i = 0; i < backpack.size(); i++) {
-                if (!backpack.get(i).isEmpty()) spawnAtLocation(server, backpack.get(i));
-                backpack.set(i, ItemStack.EMPTY);
-            }
-            if (!getMainHandItem().isEmpty()) {
-                spawnAtLocation(server, getMainHandItem().copy());
-                setItemSlot(EquipmentSlot.MAINHAND, ItemStack.EMPTY);
+            say(source.getEntity() instanceof Player ? Phrases.KILLED_BY_PLAYER : Phrases.DEATH);
+            cancelTask(server);
+            dropEverything(server);
+            if (getUUID().equals(Companion.current(server.getServer()))) {
+                Companion.remember(server.getServer(), null);
             }
         }
         super.die(source);
@@ -610,6 +817,7 @@ public class DenchikEntity extends PathfinderMob {
         super.addAdditionalSaveData(output);
         ContainerHelper.saveAllItems(output, backpack);
         output.putInt("Hunger", hunger);
+        output.putBoolean("Guard", guard);
         if (leader != null) output.putString("Leader", leader.toString());
     }
 
@@ -619,6 +827,7 @@ public class DenchikEntity extends PathfinderMob {
         backpack.clear();
         ContainerHelper.loadAllItems(input, backpack);
         hunger = input.getIntOr("Hunger", 20 * 60 * 3);
+        guard = input.getBooleanOr("Guard", false);
         String saved = input.getStringOr("Leader", "");
         leader = saved.isEmpty() ? null : UUID.fromString(saved);
     }

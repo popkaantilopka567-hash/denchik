@@ -1,25 +1,42 @@
 package com.denchik;
 
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.fabric.api.object.builder.v1.entity.FabricDefaultAttributeRegistry;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
-import net.minecraft.world.phys.Vec3;
 
 public class DenchikMod implements ModInitializer {
     public static final String ID = "denchik";
     public static EntityType<DenchikEntity> DENCHIK;
+
+    /** Игроки, к которым Дэнчик скоро придёт (мир должен успеть прогрузиться). */
+    private final Map<UUID, Integer> arriving = new HashMap<>();
 
     public static Identifier id(String path) {
         return Identifier.fromNamespaceAndPath(ID, path);
@@ -35,22 +52,70 @@ public class DenchikMod implements ModInitializer {
                         .clientTrackingRange(10)
                         .build(key));
         FabricDefaultAttributeRegistry.register(DENCHIK, DenchikEntity.createAttributes());
+        PayloadTypeRegistry.clientboundPlay().register(SubtitlePayload.TYPE, SubtitlePayload.CODEC);
 
-        CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
-                dispatcher.register(Commands.literal("denchik")
-                        .then(Commands.literal("spawn").executes(ctx -> spawn(ctx.getSource())))));
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) ->
+                arriving.put(handler.getPlayer().getUUID(), 60));
+        ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) ->
+                arriving.put(newPlayer.getUUID(), 60));
+
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            for (UUID playerId : List.copyOf(arriving.keySet())) {
+                int left = arriving.get(playerId) - 1;
+                if (left > 0) {
+                    arriving.put(playerId, left);
+                    continue;
+                }
+                arriving.remove(playerId);
+                ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+                if (player != null && player.isAlive()) Companion.bring(player);
+            }
+        });
+
+        // ПКМ по блоку после просьбы «Сломай блок»
+        UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
+            if (level.isClientSide() || hand != InteractionHand.MAIN_HAND) return InteractionResult.PASS;
+            for (DenchikEntity denchik : level.getEntitiesOfClass(DenchikEntity.class,
+                    player.getBoundingBox().inflate(32.0), DenchikEntity::isAlive)) {
+                if (denchik.showBlock(player, hit.getBlockPos())) return InteractionResult.SUCCESS;
+            }
+            return InteractionResult.PASS;
+        });
+
+        // Реакция на смерть игрока
+        ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
+            if (!(entity instanceof ServerPlayer player)) return;
+            if (Companion.current(((ServerLevel) player.level()).getServer()) == null) return;
+            String[] lines = source.getEntity() instanceof DenchikEntity ? Phrases.EZ : Phrases.SOSO;
+            String line = lines[player.getRandom().nextInt(lines.length)];
+            ServerPlayNetworking.send(player, new SubtitlePayload(line));
+        });
+
+        CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
+            LiteralArgumentBuilder<CommandSourceStack> ask = Commands.literal("ask");
+            for (Request request : Request.values()) {
+                ask.then(Commands.literal(request.command())
+                        .executes(ctx -> ask(ctx.getSource(), request)));
+            }
+            dispatcher.register(Commands.literal("denchik")
+                    .then(Commands.literal("spawn").executes(ctx -> {
+                        Companion.bring(ctx.getSource().getPlayerOrException());
+                        return 1;
+                    }))
+                    .then(ask));
+        });
     }
 
-    private static int spawn(CommandSourceStack source) {
-        ServerLevel level = source.getLevel();
-        Vec3 pos = source.getPosition();
-        DenchikEntity denchik = DENCHIK.create(level, EntitySpawnReason.COMMAND);
-        if (denchik == null) {
-            return 0;
+    private static int ask(CommandSourceStack source, Request request) throws CommandSyntaxException {
+        ServerPlayer player = source.getPlayerOrException();
+        ServerLevel level = (ServerLevel) player.level();
+        DenchikEntity nearest = null;
+        for (DenchikEntity denchik : level.getEntitiesOfClass(DenchikEntity.class,
+                player.getBoundingBox().inflate(32.0), DenchikEntity::isAlive)) {
+            if (nearest == null || denchik.distanceToSqr(player) < nearest.distanceToSqr(player)) nearest = denchik;
         }
-        denchik.snapTo(pos.x, pos.y, pos.z, 0.0f, 0.0f);
-        level.addFreshEntity(denchik);
-        denchik.say(Phrases.SPAWN);
+        if (nearest == null) return 0;
+        nearest.request(player, request);
         return 1;
     }
 }
