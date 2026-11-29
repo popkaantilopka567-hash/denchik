@@ -360,7 +360,7 @@ public class DenchikEntity extends PathfinderMob {
     /** Только брёвна настоящих деревьев и открытые уголь/железо, чтобы не ломать постройки. */
     private boolean isMineable(ServerLevel level, BlockPos pos) {
         BlockState state = level.getBlockState(pos);
-        if (state.is(BlockTags.COAL_ORES) || state.is(BlockTags.IRON_ORES)) {
+        if (BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath().endsWith("coal_ore") || state.is(BlockTags.IRON_ORES)) {
             return level.isEmptyBlock(pos.above()) || level.isEmptyBlock(pos.north()) || level.isEmptyBlock(pos.south())
                     || level.isEmptyBlock(pos.east()) || level.isEmptyBlock(pos.west());
         }
