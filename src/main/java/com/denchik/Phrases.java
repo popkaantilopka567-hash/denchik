@@ -45,4 +45,24 @@ public final class Phrases {
     public static final String[] NOTHING_TO_GIVE = {"У меня пусто, попрошайка.", "Нечего скидывать. Сам нищий."};
     public static final String[] AWAY = {"Да пожалуйста, сам не хотел тут стоять.", "Отхожу. Обидно, между прочим."};
     public static final String[] GUARD = {"Ладно, крышую. Не бесплатно.", "Стой за мной, слабак."};
+
+    public static final String[] LEVEL_UP = {"Я прокачался. Завидуй.", "Новый уровень. Ты всё ещё нуб."};
+    public static final String[] CRAFT = {"Сам скрафтил, без твоей хелпы: ", "Глянь, чё сделал: "};
+    public static final String[] MATERIAL = {"О, ресы. Беру: ", "Ладно, это пригодится: "};
+    public static final String[] DIED_LAVA = {"сосо, искупался в лаве?", "Лава не вода, гений. сосо."};
+    public static final String[] DIED_FALL = {"сосо. Летать не научился?", "Гравитация передаёт ез кв."};
+    public static final String[] DIED_WATER = {"сосо. Дышать под водой не завезли.", "Утонул. Серьёзно?"};
+    public static final String[] DIED_MOB = {"сосо, тебя моб уделал.", "Моб тебе: ез кв."};
+    public static final String[] SAW_LAVA = {"Ты в лаве! Вылезай, дурень!", "Лава! Ресы спасай!"};
+    public static final String[] SAW_FIRE = {"Ты горишь, умник.", "Пахнет жареным. Это ты."};
+    public static final String[] SAW_DROWN = {"Воздух кончается, всплывай!", "Ты не рыба. Наверх!"};
+    public static final String[] SAW_LOW_HP = {"У тебя лоу хп, поешь уже.", "Лоу хп. Сдохнешь, ресы мои."};
+    public static final String[] SAW_NETHER = {"Незер. Лава, огонь и ты. Прекрасно.", "Опять в это пекло..."};
+    public static final String[] SAW_END = {"Энд. Пустота и скука.", "Край. Под ноги смотри."};
+    public static final String[] SAW_HOME = {"Верхний мир. Хоть дышать можно.", "Вернулись. Живые, надо же."};
+    public static final String[] SAW_TREASURE = {"О, ничё такая добыча. Поделишься?", "Ценная штука. Не профукай."};
+    public static final String[] SAW_BOSS = {"Завалил босса? Ну ладно, это сильно.", "Нифига себе. Один раз повезло."};
+    public static final String[] SAW_KILL = {"Жителей-то за что?", "Ты совсем уже? Мирных не трогают."};
+    public static final String[] SAW_SLEEP = {"Спать? Ну дрыхни.", "Только не храпи."};
+    public static final String[] SAW_STORM = {"Гроза. Сейчас шарахнет.", "Молнии. Держись от меня подальше, магнит."};
 }

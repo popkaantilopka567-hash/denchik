@@ -15,13 +15,17 @@ public final class Subtitles {
 
     /** Букв за тик (20 тиков в секунде). */
     private static final float SPEED = 1.3f;
-    private static final int MAX_WIDTH = 260;
+    private static final int MAX_WIDTH = 320;
+    /** Длительность появления и исчезновения, мс. */
+    private static final long ANIMATION = 250;
 
     private static final Deque<String> queue = new ArrayDeque<>();
     private static String text;
     private static float typed;
     private static int hold;
     private static TypingSound sound;
+    private static long shownAt;
+    private static long closingAt;
 
     public static void add(String line) {
         if (queue.size() >= 3) queue.removeFirst();
@@ -42,12 +46,25 @@ public final class Subtitles {
             if (text == null) return;
             typed = 0;
             hold = 0;
+            shownAt = System.currentTimeMillis();
+            closingAt = 0;
+            return;
+        }
+
+        // сначала окно появляется, потом начинается печать
+        if (System.currentTimeMillis() - shownAt < ANIMATION) return;
+        if (closingAt != 0) {
+            if (System.currentTimeMillis() - closingAt >= ANIMATION) text = null;
+            return;
+        }
+        if (typed == 0) {
             sound = new TypingSound();
             client.getSoundManager().play(sound);
         }
 
         if (typed < text.length()) {
-            typed = Math.min(text.length(), typed + SPEED);
+            // длинные ответы печатаются быстрее
+            typed = Math.min(text.length(), typed + Math.max(SPEED, text.length() / 120.0f));
             if (typed >= text.length()) stopSound(client); // текст дописан: звук кончается
             return;
         }
@@ -55,7 +72,7 @@ public final class Subtitles {
         // держим готовый текст на экране
         hold++;
         int need = queue.isEmpty() ? 50 + text.length() / 2 : 25;
-        if (hold >= need) text = null;
+        if (hold >= need) closingAt = System.currentTimeMillis();
     }
 
     private static void stopSound(Minecraft client) {
@@ -81,19 +98,35 @@ public final class Subtitles {
         int boxWidth = widest + 16;
         int boxHeight = 22 + lines.size() * 10;
         int x = (screenWidth - boxWidth) / 2;
-        int y = screenHeight - 68 - boxHeight;
 
-        graphics.fill(x, y, x + boxWidth, y + boxHeight, 0xB0101010);
-        graphics.text(font, "Дэнчик", x + 8, y + 6, 0xFFFFD54A, true);
+        // 0 окно скрыто, 1 полностью видно
+        long now = System.currentTimeMillis();
+        float shown = closingAt != 0
+                ? 1.0f - (now - closingAt) / (float) ANIMATION
+                : (now - shownAt) / (float) ANIMATION;
+        shown = Math.max(0.0f, Math.min(1.0f, shown));
+        float eased = 1.0f - (1.0f - shown) * (1.0f - shown) * (1.0f - shown);
+        // выезжает снизу и проявляется, при исчезновении наоборот
+        int y = screenHeight - 68 - boxHeight + Math.round((1.0f - eased) * 18);
+        // совсем прозрачный текст игра рисует непрозрачным, поэтому такой кадр пропускаем
+        if (eased < 0.05f) return;
+
+        graphics.fill(x, y, x + boxWidth, y + boxHeight, fade(0xB0101010, eased));
+        graphics.text(font, "Дэнчик", x + 8, y + 6, fade(0xFFFFD54A, eased), true);
 
         int left = (int) typed;
         int lineY = y + 18;
         for (String line : lines) {
             if (left <= 0) break;
-            graphics.text(font, line.substring(0, Math.min(left, line.length())), x + 8, lineY, 0xFFFFFFFF, true);
+            graphics.text(font, line.substring(0, Math.min(left, line.length())), x + 8, lineY, fade(0xFFFFFFFF, eased), true);
             left -= line.length() + 1;
             lineY += 10;
         }
+    }
+
+    private static int fade(int color, float amount) {
+        int alpha = Math.round((color >>> 24) * amount);
+        return alpha << 24 | color & 0xFFFFFF;
     }
 
     private static List<String> wrap(Font font, String source, int maxWidth) {

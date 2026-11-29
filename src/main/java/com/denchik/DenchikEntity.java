@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
@@ -76,6 +77,7 @@ public class DenchikEntity extends PathfinderMob {
     private boolean refused;
     private UUID breakAsker;
     private int breakAskedUntil;
+    private int giftXpAt;
 
     /** Клиент подставляет сюда открытие меню просьб. */
     public static Runnable menuOpener = () -> {};
@@ -121,8 +123,8 @@ public class DenchikEntity extends PathfinderMob {
             sayText(fallback);
             return;
         }
-        CompletableFuture<String> answer = DenchikMod.AI.ask("[Событие] " + Events.describe(lines) + detail
-                + " " + stateForAi(), Events.isMinor(lines) ? 20000 : 0);
+        CompletableFuture<String> answer = DenchikMod.AI.ask("[Событие] " + Events.describe(lines) + detail,
+                stateForAi(), Events.isMinor(lines) ? 20000 : 0);
         if (answer == null) {
             if (!Events.isMinor(lines)) sayText(fallback);
             return;
@@ -136,7 +138,7 @@ public class DenchikEntity extends PathfinderMob {
     public void chat(ServerPlayer player, String message) {
         if (!(level() instanceof ServerLevel level) || !DenchikMod.AI.enabled()) return;
         CompletableFuture<String> answer = DenchikMod.AI.ask("[Чат] " + player.getName().getString()
-                + " говорит: " + message + " " + stateForAi() + " " + playerForAi(player), 2000);
+                + " говорит: " + message, contextFor(player), 2000);
         if (answer == null) {
             sayText("Не тараторь, дай подумать.");
             return;
@@ -152,6 +154,11 @@ public class DenchikEntity extends PathfinderMob {
                 player.sendSystemMessage(Component.literal("[Дэнчик ИИ] " + reason));
             }
         }));
+    }
+
+    /** Обстановка для нейросети: Дэнчик, игрок и недавние события. */
+    public String contextFor(ServerPlayer player) {
+        return stateForAi() + " " + playerForAi(player) + " " + WorldWatcher.journal(player);
     }
 
     private String stateForAi() {
@@ -217,9 +224,12 @@ public class DenchikEntity extends PathfinderMob {
             }
         }
 
+        if (tickCount % 20 == 0) applyStats(level);
+
         if (handleAnger(level)) return;
         if (handleMonsters(level)) return;
         handleFood();
+        if (task == Task.IDLE && tickCount % 100 == 0) craft(level);
 
         if (leader != null) {
             Player player = level.getPlayerByUUID(leader);
@@ -264,7 +274,10 @@ public class DenchikEntity extends PathfinderMob {
 
     private boolean handleMonsters(ServerLevel level) {
         if (enemy != null && !enemy.isAlive()) {
-            if (enemy.getLastHurtByMob() == this) say(Phrases.WIN, 100);
+            if (enemy.getLastHurtByMob() == this) {
+                say(Phrases.WIN, 100);
+                gainXp(level, 8);
+            }
             enemy = null;
         }
 
@@ -395,7 +408,7 @@ public class DenchikEntity extends PathfinderMob {
             if (roll == 9) say(Phrases.IDLE, 20 * 30);
             return;
         }
-        if (roll < 3 && (!hasFood() || !isWeapon(getMainHandItem()))) {
+        if (roll < 3 && (!hasFood() || weaponTier(getMainHandItem()) < 3)) {
             targetPos = findBlock(level, true);
             if (targetPos != null) {
                 startTask(Task.CHEST);
@@ -499,9 +512,9 @@ public class DenchikEntity extends PathfinderMob {
 
         mineProgress++;
         if (mineProgress % 8 == 0) wave();
-        level.destroyBlockProgress(getId(), targetPos, Math.min(9, mineProgress / 6));
+        level.destroyBlockProgress(getId(), targetPos, Math.min(9, mineProgress * 10 / (60 - Progress.pickaxe(level.getServer()) * 11)));
 
-        if (mineProgress >= 60) {
+        if (mineProgress >= 60 - Progress.pickaxe(level.getServer()) * 11) {
             BlockState state = level.getBlockState(targetPos);
             List<ItemStack> drops = new ArrayList<>(Block.getDrops(state, level, targetPos, null));
             level.destroyBlock(targetPos, false, this);
@@ -510,6 +523,7 @@ public class DenchikEntity extends PathfinderMob {
                 if (!rest.isEmpty()) spawnAtLocation(level, rest);
             }
             say(Phrases.MINE_DONE, 100);
+            gainXp(level, 3);
             cancelTask(level);
         }
     }
@@ -532,7 +546,7 @@ public class DenchikEntity extends PathfinderMob {
         for (int slot = 0; slot < container.getContainerSize(); slot++) {
             ItemStack stack = container.getItem(slot);
             if (stack.isEmpty()) continue;
-            if (isWeapon(stack) && !isWeapon(getMainHandItem())) {
+            if (isWeapon(stack) && weaponTier(stack) > weaponTier(getMainHandItem())) {
                 ItemStack weapon = container.removeItem(slot, 1);
                 taken.add(weapon.getHoverName().getString());
                 equip(weapon);
@@ -553,6 +567,7 @@ public class DenchikEntity extends PathfinderMob {
             say(Phrases.CHEST_EMPTY);
         } else {
             sayEvent(Phrases.CHEST_TAKE, String.join(", ", taken));
+            gainXp(level, 2);
         }
         giveUp(level); // не проверять этот сундук снова пару минут
     }
@@ -663,7 +678,7 @@ public class DenchikEntity extends PathfinderMob {
                 list.append(' ').append(stack.getHoverName().getString()).append(" x").append(stack.getCount()).append(';');
             }
         }
-        return "Хп " + (int) getHealth() + "/" + (int) getMaxHealth() + ". В рюкзаке: "
+        return progressText() + " Хп " + (int) getHealth() + "/" + (int) getMaxHealth() + ". В рюкзаке: "
                 + (list.isEmpty() ? "пусто, как у тебя в голове." : list.toString());
     }
 
@@ -776,16 +791,150 @@ public class DenchikEntity extends PathfinderMob {
         say(Phrases.GOT_WEAPON, 100);
     }
 
+    /** Берёт из рюкзака лучшее оружие, если оно лучше того, что в руке. */
     private void equipWeaponFromBackpack() {
-        if (isWeapon(getMainHandItem())) return;
+        int best = -1;
+        int bestTier = weaponTier(getMainHandItem());
         for (int i = 0; i < backpack.size(); i++) {
-            if (isWeapon(backpack.get(i))) {
-                ItemStack weapon = backpack.get(i);
-                backpack.set(i, ItemStack.EMPTY);
-                equip(weapon);
-                return;
+            if (weaponTier(backpack.get(i)) > bestTier) {
+                best = i;
+                bestTier = weaponTier(backpack.get(i));
             }
         }
+        if (best >= 0) {
+            ItemStack weapon = backpack.get(best);
+            backpack.set(best, ItemStack.EMPTY);
+            equip(weapon);
+        }
+    }
+
+    // ---------- Развитие ----------
+
+    private static final String[] TIERS = {"нет", "деревянный", "каменный", "железный", "алмазный", "незеритовый"};
+
+    private static String itemId(ItemStack stack) {
+        return BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
+    }
+
+    private static int weaponTier(ItemStack stack) {
+        if (!isWeapon(stack)) return 0;
+        String id = itemId(stack);
+        if (id.startsWith("wooden_") || id.startsWith("golden_")) return 1;
+        if (id.startsWith("stone_") || id.startsWith("copper_")) return 2;
+        if (id.startsWith("diamond_")) return 4;
+        if (id.startsWith("netherite_")) return 5;
+        return 3;
+    }
+
+    private static boolean isMaterial(ItemStack stack) {
+        if (stack.isEmpty()) return false;
+        if (stack.is(ItemTags.LOGS)) return true;
+        return switch (itemId(stack)) {
+            case "cobblestone", "cobbled_deepslate", "coal", "charcoal", "raw_iron", "iron_ingot", "diamond" -> true;
+            default -> false;
+        };
+    }
+
+    private int count(Predicate<ItemStack> match) {
+        return backpack.stream().filter(s -> !s.isEmpty() && match.test(s)).mapToInt(ItemStack::getCount).sum();
+    }
+
+    private void use(Predicate<ItemStack> match, int amount) {
+        for (ItemStack stack : backpack) {
+            if (amount <= 0) return;
+            if (!stack.isEmpty() && match.test(stack)) {
+                int taken = Math.min(amount, stack.getCount());
+                stack.shrink(taken);
+                amount -= taken;
+            }
+        }
+    }
+
+    /** Пробует потратить материалы на инструмент нужного уровня: head единиц плюс одно бревно. */
+    private boolean pay(int tier, int head) {
+        Predicate<ItemStack> logs = s -> s.is(ItemTags.LOGS);
+        Predicate<ItemStack> fuel = s -> itemId(s).equals("coal") || itemId(s).equals("charcoal");
+        Predicate<ItemStack> main = switch (tier) {
+            case 1 -> logs;
+            case 2 -> s -> itemId(s).equals("cobblestone") || itemId(s).equals("cobbled_deepslate");
+            case 3 -> s -> itemId(s).equals("iron_ingot");
+            default -> s -> itemId(s).equals("diamond");
+        };
+        int needLogs = tier == 1 ? head + 1 : 1;
+        if (count(logs) < needLogs) return false;
+        if (count(main) < head) {
+            // сырое железо «переплавляет», если есть уголь
+            Predicate<ItemStack> raw = s -> itemId(s).equals("raw_iron");
+            if (tier != 3 || count(raw) < head || count(fuel) < 1) return false;
+            use(raw, head);
+            use(fuel, 1);
+            use(logs, 1);
+            return true;
+        }
+        if (tier == 1) {
+            use(logs, needLogs);
+        } else {
+            use(main, head);
+            use(logs, 1);
+        }
+        return true;
+    }
+
+    /** Крафтит за раз одну вещь: сначала меч, потом кирку. */
+    private void craft(ServerLevel level) {
+        for (int tier = 4; tier > weaponTier(getMainHandItem()); tier--) {
+            if (!pay(tier, 2)) continue;
+            ItemStack sword = new ItemStack(switch (tier) {
+                case 1 -> Items.WOODEN_SWORD;
+                case 2 -> Items.STONE_SWORD;
+                case 3 -> Items.IRON_SWORD;
+                default -> Items.DIAMOND_SWORD;
+            });
+            ItemStack old = getMainHandItem().copy();
+            setItemSlot(EquipmentSlot.MAINHAND, sword);
+            if (!old.isEmpty()) {
+                ItemStack rest = store(old);
+                if (!rest.isEmpty()) spawnAtLocation(level, rest);
+            }
+            wave();
+            sayEvent(Phrases.CRAFT, TIERS[tier] + " меч");
+            gainXp(level, 6);
+            return;
+        }
+        for (int tier = 4; tier > Progress.pickaxe(level.getServer()); tier--) {
+            if (!pay(tier, 3)) continue;
+            Progress.setPickaxe(level.getServer(), tier);
+            wave();
+            sayEvent(Phrases.CRAFT, TIERS[tier] + " кирка");
+            gainXp(level, 6);
+            return;
+        }
+    }
+
+    private void gainXp(ServerLevel level, int amount) {
+        int before = Progress.level(level.getServer());
+        Progress.addXp(level.getServer(), amount);
+        int after = Progress.level(level.getServer());
+        if (after > before) {
+            applyStats(level);
+            heal(4.0f);
+            sayEvent(Phrases.LEVEL_UP, " Уровень " + after + ".");
+        }
+    }
+
+    /** Каждый уровень даёт здоровье и силу удара. */
+    private void applyStats(ServerLevel level) {
+        int bonus = Progress.level(level.getServer()) - 1;
+        getAttribute(Attributes.MAX_HEALTH).setBaseValue(20.0 + 2.0 * bonus);
+        getAttribute(Attributes.ATTACK_DAMAGE).setBaseValue(2.0 + 0.4 * bonus);
+    }
+
+    private String progressText() {
+        if (!(level() instanceof ServerLevel level)) return "";
+        int next = Progress.xpForNext(level.getServer());
+        return "Уровень " + Progress.level(level.getServer())
+                + (next > 0 ? " (до следующего " + next + " опыта)" : " (максимум)")
+                + ", кирка: " + TIERS[Progress.pickaxe(level.getServer())] + ".";
     }
 
     // ---------- Взаимодействие с игроком ----------
@@ -809,11 +958,26 @@ public class DenchikEntity extends PathfinderMob {
             eat(food);
         } else if (angryTime > 0) {
             say(Phrases.ANGRY, 40);
+        } else if (isMaterial(held) && level() instanceof ServerLevel level) {
+            ItemStack gift = held.copy();
+            String name = itemName(gift) + " x" + gift.getCount();
+            ItemStack rest = store(gift);
+            if (!player.hasInfiniteMaterials()) held.setCount(rest.getCount());
+            sayEvent(Phrases.MATERIAL, name);
+            if (tickCount >= giftXpAt) {
+                giftXpAt = tickCount + 200;
+                gainXp(level, 2);
+            }
         } else if (isWeapon(held)) {
             ItemStack weapon = held.copyWithCount(1);
             if (!player.hasInfiniteMaterials()) held.shrink(1);
-            sayEvent(Phrases.GIFT, "");
-            equip(weapon);
+            sayEvent(Phrases.GIFT, " Это " + itemName(weapon) + ".");
+            if (weaponTier(weapon) >= weaponTier(getMainHandItem())) {
+                equip(weapon);
+            } else {
+                ItemStack rest = store(weapon);
+                if (!rest.isEmpty() && level() instanceof ServerLevel server) spawnAtLocation(server, rest);
+            }
         }
         return InteractionResult.SUCCESS;
     }

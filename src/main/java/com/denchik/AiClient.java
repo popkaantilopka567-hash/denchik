@@ -29,9 +29,9 @@ public final class AiClient {
     /** Технические правила, добавляются к любому характеру. */
     private static final String RULES = """
             Технические правила:
-            - Отвечай по-русски, одной или двумя короткими фразами, не длиннее 180 символов: ответ виден в субтитрах.
+            - Отвечай по-русски. Обычно одна-две фразы; если разговор требует, можно подробнее, но не длиннее 350 символов: ответ виден в субтитрах.
             - Без эмодзи, разметки, кавычек вокруг ответа и своего имени в начале.
-            - «[Событие]» означает то, что прямо сейчас произошло: отреагируй на это. «[Чат]» означает слова игрока: ответь по смыслу.
+            - «[Событие]» означает то, что прямо сейчас произошло: отреагируй на это. «[Чат]» означает слова игрока: ответь по смыслу. «[Инициатива]» означает, что ты сам начинаешь разговор.
             - В круглых скобках дана настоящая обстановка. Опирайся на неё и не зачитывай без нужды.
             - Ещё слэнг: «лоу хп» (мало здоровья), «сосо» (насмешка после смерти игрока), «был бы тал крушителя, я бы тебя победил» (когда игрок победил тебя).
             - Разговором ты не выполняешь действия. Если просят что-то сделать, скажи ткнуть по тебе правой кнопкой с пустой рукой: там меню просьб.
@@ -40,9 +40,11 @@ public final class AiClient {
     /** Начало промпта версии 1.2: такой заменяется на новый. */
     private static final String OLD_PROMPT_START = "Ты Дэнчик, NPC в Minecraft, напарник";
 
-    private static final int HISTORY_LIMIT = 12;
+    private static final int HISTORY_LIMIT = 16;
+    /** Ограничение истории по буквам, чтобы уложиться в лимиты сервиса. */
+    private static final int HISTORY_CHARS = 2200;
     private static final int MAX_PER_MINUTE = 20;
-    private static final int MAX_LENGTH = 220;
+    private static final int MAX_LENGTH = 400;
 
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
     private final Deque<JsonObject> history = new ArrayDeque<>();
@@ -53,6 +55,8 @@ public final class AiClient {
     private String url = DEFAULT_URL;
     private String model = DEFAULT_MODEL;
     private String prompt = "";
+    /** Запасной короткий промпт, если полный не проходит по лимиту. */
+    private String shortPrompt = "";
     private long lastRequest;
 
     public AiClient(Path file) {
@@ -72,8 +76,14 @@ public final class AiClient {
             url = read(json, "url", DEFAULT_URL);
             model = read(json, "model", DEFAULT_MODEL);
             String own = read(json, "prompt", "");
-            prompt = (own.isEmpty() ? builtInPrompt() : own) + "\n\n" + RULES;
-            history.clear();
+            if (own.isEmpty()) {
+                String character = resource("denchik_prompt.txt");
+                prompt = character + "\n\n" + resource("denchik_mind.txt") + "\n\n" + RULES;
+                shortPrompt = character + "\n\n" + RULES;
+            } else {
+                prompt = own + "\n\n" + RULES;
+                shortPrompt = prompt;
+            }
             return null;
         } catch (IOException | RuntimeException e) {
             apiKey = "";
@@ -119,11 +129,16 @@ public final class AiClient {
         Files.writeString(file, new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create().toJson(json));
     }
 
-    private static String builtInPrompt() throws IOException {
-        try (InputStream stream = AiClient.class.getResourceAsStream("/denchik_prompt.txt")) {
-            if (stream == null) throw new IOException("в моде нет denchik_prompt.txt");
+    private static String resource(String name) throws IOException {
+        try (InputStream stream = AiClient.class.getResourceAsStream("/" + name)) {
+            if (stream == null) throw new IOException("в моде нет " + name);
             return new String(stream.readAllBytes(), StandardCharsets.UTF_8).trim();
         }
+    }
+
+    /** Забыть разговор (при смене мира). */
+    public synchronized void forget() {
+        history.clear();
     }
 
     public synchronized String apiKey() {
@@ -159,42 +174,33 @@ public final class AiClient {
     /**
      * Спрашивает нейросеть. Возвращает null, если ключа нет или запросы идут слишком часто.
      *
-     * @param minGap сколько миллисекунд должно пройти с прошлого запроса
+     * @param content то, что запоминается в истории разговора
+     * @param context обстановка на этот момент, в историю не попадает
+     * @param minGap  сколько миллисекунд должно пройти с прошлого запроса
      */
-    public synchronized CompletableFuture<String> ask(String content, long minGap) {
+    public synchronized CompletableFuture<String> ask(String content, String context, long minGap) {
         if (apiKey.isEmpty()) return null;
         long now = System.currentTimeMillis();
         while (!recent.isEmpty() && now - recent.peekFirst() > 60_000) recent.removeFirst();
         if (recent.size() >= MAX_PER_MINUTE || now - lastRequest < minGap) return null;
 
-        JsonObject user = message("user", content);
-        JsonArray messages = new JsonArray();
-        messages.add(message("system", prompt));
-        history.forEach(messages::add);
-        messages.add(user);
-
-        JsonObject body = new JsonObject();
-        body.addProperty("model", model);
-        body.add("messages", messages);
-        body.addProperty("max_completion_tokens", 1024);
-        body.addProperty("temperature", 0.8);
-        if (model.contains("gpt-oss")) body.addProperty("reasoning_effort", "medium");
-
+        boolean talk = content.startsWith("[Чат]");
+        String full = context.isEmpty() ? content : content + " " + context;
         HttpRequest request;
+        HttpRequest smaller;
         try {
-            request = HttpRequest.newBuilder(URI.create(url))
-                    .timeout(Duration.ofSeconds(20))
-                    .header("Authorization", "Bearer " + apiKey)
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
-                    .build();
+            request = request(prompt, true, full, talk);
+            smaller = request(shortPrompt, false, full, talk);
         } catch (IllegalArgumentException e) {
             return CompletableFuture.failedFuture(new IOException("неверный url или api_key в настройках"));
         }
         lastRequest = now;
         recent.addLast(now);
 
-        return http.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+        return send(request)
+                // 413: запрос не влез в лимит, повторяем без истории и с коротким промптом
+                .thenCompose(response -> response.statusCode() == 413
+                        ? send(smaller) : CompletableFuture.completedFuture(response))
                 .thenApply(response -> {
                     if (response.statusCode() != 200) {
                         throw new IllegalStateException(explain(response.statusCode()));
@@ -203,15 +209,47 @@ public final class AiClient {
                             .getAsJsonArray("choices").get(0).getAsJsonObject()
                             .getAsJsonObject("message").get("content").getAsString());
                     if (answer.isEmpty()) throw new IllegalStateException("пустой ответ");
-                    remember(user, message("assistant", answer));
+                    remember(message("user", content), message("assistant", answer));
                     return answer;
                 });
+    }
+
+    private HttpRequest request(String system, boolean withHistory, String content, boolean talk) {
+        JsonArray messages = new JsonArray();
+        messages.add(message("system", system));
+        if (withHistory) history.forEach(messages::add);
+        messages.add(message("user", content));
+
+        JsonObject body = new JsonObject();
+        body.addProperty("model", model);
+        body.add("messages", messages);
+        body.addProperty("max_completion_tokens", talk ? 900 : 600);
+        body.addProperty("temperature", 0.8);
+        if (model.contains("gpt-oss")) body.addProperty("reasoning_effort", talk ? "medium" : "low");
+
+        return HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(25))
+                .header("Authorization", "Bearer " + apiKey)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
+                .build();
+    }
+
+    private CompletableFuture<HttpResponse<String>> send(HttpRequest request) {
+        return http.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
     private synchronized void remember(JsonObject user, JsonObject answer) {
         history.addLast(user);
         history.addLast(answer);
-        while (history.size() > HISTORY_LIMIT) history.removeFirst();
+        while (history.size() > HISTORY_LIMIT || history.size() > 2 && historyLength() > HISTORY_CHARS) {
+            history.removeFirst();
+            history.removeFirst();
+        }
+    }
+
+    private int historyLength() {
+        return history.stream().mapToInt(entry -> entry.get("content").getAsString().length()).sum();
     }
 
     private static JsonObject message(String role, String content) {
@@ -225,6 +263,7 @@ public final class AiClient {
         return switch (status) {
             case 401, 403 -> "ошибка " + status + ": проверь api_key";
             case 404 -> "ошибка 404: проверь url и model";
+            case 413 -> "ошибка 413: запрос слишком большой для лимита сервиса";
             case 429 -> "ошибка 429: лимит запросов, подожди";
             default -> "ошибка " + status;
         };

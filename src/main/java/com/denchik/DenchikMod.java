@@ -15,7 +15,9 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
@@ -108,25 +110,16 @@ public class DenchikMod implements ModInitializer {
             return InteractionResult.PASS;
         });
 
-        // Реакция на смерть игрока
-        ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
-            if (!(entity instanceof ServerPlayer player)) return;
-            if (Companion.current(((ServerLevel) player.level()).getServer()) == null) return;
-            String[] lines = source.getEntity() instanceof DenchikEntity ? Phrases.EZ : Phrases.SOSO;
-            String fallback = lines[player.getRandom().nextInt(lines.length)];
-            CompletableFuture<String> answer = AI.ask("[Событие] " + Events.describe(lines), 0);
-            if (answer == null) {
-                ServerPlayNetworking.send(player, new SubtitlePayload(fallback));
-                return;
-            }
-            MinecraftServer server = ((ServerLevel) player.level()).getServer();
-            UUID playerId = player.getUUID();
-            answer.whenComplete((text, error) -> server.execute(() -> {
-                ServerPlayer target = server.getPlayerList().getPlayer(playerId);
-                if (target != null) {
-                    ServerPlayNetworking.send(target, new SubtitlePayload(error == null ? text : fallback));
-                }
-            }));
+        // события мира: смерти, сломанные блоки и прочее
+        ServerLivingEntityEvents.AFTER_DEATH.register(WorldWatcher::onDeath);
+        PlayerBlockBreakEvents.AFTER.register((level, player, pos, state, blockEntity) -> {
+            if (player instanceof ServerPlayer serverPlayer) WorldWatcher.onBlockBroken(serverPlayer, state);
+        });
+        ServerTickEvents.END_SERVER_TICK.register(WorldWatcher::tick);
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> {
+            AI.forget();
+            WorldWatcher.reset();
+            arriving.clear();
         });
 
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
@@ -160,7 +153,29 @@ public class DenchikMod implements ModInitializer {
         return 1;
     }
 
-    private static DenchikEntity nearest(ServerPlayer player) {
+    /**
+     * Реакция, адресованная одному игроку.
+     *
+     * @param fallback готовая фраза, если нейросеть недоступна; null означает промолчать
+     */
+    static void tell(ServerPlayer player, String fallback, String content, long minGap) {
+        MinecraftServer server = ((ServerLevel) player.level()).getServer();
+        DenchikEntity denchik = nearest(player);
+        String context = denchik != null ? denchik.contextFor(player) : WorldWatcher.journal(player);
+        CompletableFuture<String> answer = AI.ask(content, context, minGap);
+        if (answer == null) {
+            if (fallback != null) ServerPlayNetworking.send(player, new SubtitlePayload(fallback));
+            return;
+        }
+        UUID playerId = player.getUUID();
+        answer.whenComplete((text, error) -> server.execute(() -> {
+            String line = error == null ? text : fallback;
+            ServerPlayer target = server.getPlayerList().getPlayer(playerId);
+            if (target != null && line != null) ServerPlayNetworking.send(target, new SubtitlePayload(line));
+        }));
+    }
+
+    static DenchikEntity nearest(ServerPlayer player) {
         ServerLevel level = (ServerLevel) player.level();
         DenchikEntity nearest = null;
         for (DenchikEntity denchik : level.getEntitiesOfClass(DenchikEntity.class,

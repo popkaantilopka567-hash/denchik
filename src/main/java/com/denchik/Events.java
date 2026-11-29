@@ -8,6 +8,9 @@ public final class Events {
     private Events() {}
 
     private static final Map<String[], String> TEXT = Map.ofEntries(
+            Map.entry(Phrases.LEVEL_UP, "Ты получил новый уровень."),
+            Map.entry(Phrases.CRAFT, "Ты сам скрафтил вещь, похвастайся: "),
+            Map.entry(Phrases.MATERIAL, "Игрок подарил тебе ресурсы: "),
             Map.entry(Phrases.SPAWN, "Ты только что появился рядом с игроком."),
             Map.entry(Phrases.DEATH, "Ты погибаешь."),
             Map.entry(Phrases.KILLED_BY_PLAYER, "Игрок победил и убил тебя."),
