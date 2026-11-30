@@ -1,5 +1,6 @@
 package com.denchik;
 
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -47,8 +48,13 @@ public class DenchikMod implements ModInitializer {
     public static EntityType<DenchikEntity> DENCHIK;
     public static final Logger LOGGER = LoggerFactory.getLogger(ID);
     public static final Memory MEMORY = new Memory();
+    public static final Personas PERSONAS = new Personas();
     public static final AiClient AI = new AiClient(
             FabricLoader.getInstance().getConfigDir().resolve("denchik.json"), MEMORY);
+
+    private int personaRevision;
+    /** Чья память сейчас открыта: id персоны. */
+    private String memoryOwner = "";
 
     /** Игроки, к которым Дэнчик скоро придёт (мир должен успеть прогрузиться). */
     private final Map<UUID, Integer> arriving = new HashMap<>();
@@ -87,14 +93,18 @@ public class DenchikMod implements ModInitializer {
             }
         });
 
-        String configError = AI.load();
+        String personaError = PERSONAS.load(personaFile());
+        if (personaError != null) LOGGER.warn(personaError);
+        String configError = AI.setPersona(PERSONAS.systemPrompt());
         if (configError != null) LOGGER.warn(configError);
 
         // сообщения в чате уходят нейросети, если Дэнчик рядом
         ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
             String text = message.signedContent();
             String lower = text.toLowerCase(Locale.ROOT);
-            boolean named = lower.contains("дэнчик") || lower.contains("денчик") || lower.contains("данил");
+            boolean named = PERSONAS.active() != null
+                    ? lower.contains(PERSONAS.name().toLowerCase(Locale.ROOT))
+                    : lower.contains("дэнчик") || lower.contains("денчик") || lower.contains("данил");
             ServerLevel level = (ServerLevel) sender.level();
             // когда на сервере несколько игроков, отвечает только на обращение по имени
             if (!named && level.getServer().getPlayerList().getPlayers().size() > 1) return;
@@ -113,6 +123,9 @@ public class DenchikMod implements ModInitializer {
         });
 
         // события мира: смерти, сломанные блоки и прочее
+        // Дэнчик не умирает, а падает без сознания
+        ServerLivingEntityEvents.ALLOW_DEATH.register((entity, source, amount) ->
+                !(entity instanceof DenchikEntity denchik && denchik.fallDown(source)));
         ServerLivingEntityEvents.AFTER_DEATH.register(WorldWatcher::onDeath);
         PlayerBlockBreakEvents.AFTER.register((level, player, pos, state, blockEntity) -> {
             if (player instanceof ServerPlayer serverPlayer) WorldWatcher.onBlockBroken(serverPlayer, state);
@@ -125,12 +138,13 @@ public class DenchikMod implements ModInitializer {
         });
         // память лежит в папке мира
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
-            String error = MEMORY.open(server.getWorldPath(LevelResource.ROOT).resolve("denchik-memory.json"),
-                    Progress.friendship(server));
-            if (error != null) LOGGER.warn("Память Дэнчика не прочитана: {}", error);
+            personaRevision = PERSONAS.revision();
+            AI.setPersona(PERSONAS.systemPrompt());
+            openMemory(server);
         });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             if (server.getTickCount() % 600 == 0) MEMORY.save();
+            if (server.getTickCount() % 20 == 0 && personaRevision != PERSONAS.revision()) changePersona(server);
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             AI.forget();
@@ -150,7 +164,9 @@ public class DenchikMod implements ModInitializer {
                         return 1;
                     }))
                     .then(Commands.literal("reload").executes(ctx -> {
-                        String error = AI.load();
+                        String broken = PERSONAS.load(personaFile());
+                        String error = AI.setPersona(PERSONAS.systemPrompt());
+                        if (broken != null) error = broken;
                         String result = error != null ? "Ошибка: " + error
                                 : AI.enabled() ? "ИИ включён, модель " + AI.model()
                                 : "ИИ выключен: впишите api_key в config/denchik.json";
@@ -159,6 +175,39 @@ public class DenchikMod implements ModInitializer {
                     }))
                     .then(ask));
         });
+    }
+
+    private static Path personaFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("denchik-personas.json");
+    }
+
+    /** У каждой персоны в мире своя память: отношения, факты, разговоры и цели. */
+    private void openMemory(MinecraftServer server) {
+        memoryOwner = PERSONAS.activeId();
+        String name = memoryOwner.isEmpty() ? "denchik-memory.json" : "denchik-memory-" + memoryOwner + ".json";
+        // отношение из старых версий мода принадлежит только самому Дэнчику
+        String error = MEMORY.open(server.getWorldPath(LevelResource.ROOT).resolve(name),
+                memoryOwner.isEmpty() ? Progress.friendship(server) : 0);
+        if (error != null) LOGGER.warn("Память персонажа не прочитана: {}", error);
+    }
+
+    /** Персону сменили или отредактировали прямо во время игры. */
+    private void changePersona(MinecraftServer server) {
+        personaRevision = PERSONAS.revision();
+        String error = AI.setPersona(PERSONAS.systemPrompt());
+        if (error != null) LOGGER.warn(error);
+        if (memoryOwner.equals(PERSONAS.activeId())) return;
+        AI.forget();
+        MEMORY.save();
+        openMemory(server);
+        WorldWatcher.reset();
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            DenchikEntity denchik = nearest(player);
+            if (denchik != null) {
+                denchik.updateName();
+                denchik.say(Phrases.SPAWN);
+            }
+        }
     }
 
     private static int ask(CommandSourceStack source, Request request) throws CommandSyntaxException {
@@ -178,6 +227,7 @@ public class DenchikMod implements ModInitializer {
             DenchikEntity.Scope scope) {
         MinecraftServer server = ((ServerLevel) player.level()).getServer();
         DenchikEntity denchik = nearest(player);
+        if (denchik != null && denchik.isDowned()) return;
         String context = denchik != null ? denchik.contextFor(player) : WorldWatcher.journal(player);
         UUID playerId = player.getUUID();
         String who = player.getStringUUID();
@@ -193,14 +243,14 @@ public class DenchikMod implements ModInitializer {
                 if (fallback != null && !AiClient.isSilent(error)) send(target, who, fallback);
                 return;
             }
-            if (!reply.text().isEmpty()) ServerPlayNetworking.send(target, new SubtitlePayload(reply.text()));
+            if (!reply.text().isEmpty()) ServerPlayNetworking.send(target, new SubtitlePayload(PERSONAS.name(), reply.text()));
             if (denchik != null) denchik.apply(reply, target, scope);
         }));
     }
 
     private static void send(ServerPlayer player, String who, String text) {
         MEMORY.addSaid(who, text);
-        ServerPlayNetworking.send(player, new SubtitlePayload(text));
+        ServerPlayNetworking.send(player, new SubtitlePayload(PERSONAS.name(), text));
     }
 
     static DenchikEntity nearest(ServerPlayer player) {

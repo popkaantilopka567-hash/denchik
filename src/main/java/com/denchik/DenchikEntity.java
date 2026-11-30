@@ -7,6 +7,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import net.minecraft.core.BlockPos;
@@ -25,11 +26,14 @@ import net.minecraft.world.ContainerHelper;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.tags.DamageTypeTags;
+import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.PathfinderMob;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.goal.FloatGoal;
@@ -72,6 +76,7 @@ public class DenchikEntity extends PathfinderMob {
     private String failure = "";
     private int aiRelationAt;
     private int aiAttackAt;
+    private int downedAt;
     private BlockPos targetPos;
     private int taskTime;
     private int mineProgress;
@@ -102,11 +107,11 @@ public class DenchikEntity extends PathfinderMob {
     private int stareReplyAt;
 
     /** Клиент подставляет сюда открытие меню просьб. */
-    public static Runnable menuOpener = () -> {};
+    public static Consumer<String> menuOpener = name -> {};
 
     public DenchikEntity(EntityType<? extends DenchikEntity> type, Level level) {
         super(type, level);
-        setCustomName(Component.literal("Дэнчик"));
+        setCustomName(Component.literal(Personas.DEFAULT_NAME));
         setCustomNameVisible(true);
         setPersistenceRequired();
     }
@@ -147,12 +152,15 @@ public class DenchikEntity extends PathfinderMob {
 
     private void sayEvent(String[] lines, String detail, boolean direct) {
         if (!(level() instanceof ServerLevel level)) return;
+        // без сознания он молчит, кроме последних слов
+        if (isDowned() && lines != Phrases.DEATH && lines != Phrases.KILLED_BY_PLAYER) return;
         if (!direct && Events.isAmbient(lines) && tickCount < quietUntil) return;
         quietUntil = tickCount + QUIET_TICKS;
         boolean minor = !direct && (Events.isMinor(lines) || Events.isAmbient(lines));
         ServerPlayer near = level.getNearestPlayer(this, 48.0) instanceof ServerPlayer found ? found : null;
         String who = near == null ? Memory.WORLD : near.getStringUUID();
-        String fallback = DenchikMod.MEMORY.fresh(who, lines, detail);
+        String fallback = DenchikMod.MEMORY.fresh(who, lines, detail)
+                .replace(Personas.DEFAULT_NAME, DenchikMod.PERSONAS.name());
         CompletableFuture<Reply> answer = DenchikMod.AI.ask(who, "[Событие] " + Events.describe(lines) + detail,
                 near != null ? contextFor(near) : stateForAi(null),
                 minor ? AiClient.Priority.AMBIENT : AiClient.Priority.EVENT);
@@ -182,7 +190,7 @@ public class DenchikEntity extends PathfinderMob {
 
     /** Ответить игроку, который написал в чат. */
     public void chat(ServerPlayer player, String message) {
-        if (!(level() instanceof ServerLevel level) || !DenchikMod.AI.enabled()) return;
+        if (!(level() instanceof ServerLevel level) || !DenchikMod.AI.enabled() || isDowned()) return;
         quietUntil = tickCount + QUIET_TICKS;
         DenchikMod.MEMORY.meet(player.getStringUUID(), player.getName().getString());
         CompletableFuture<Reply> answer = DenchikMod.AI.ask(player.getStringUUID(),
@@ -198,7 +206,7 @@ public class DenchikEntity extends PathfinderMob {
                 Throwable cause = error.getCause() == null ? error : error.getCause();
                 DenchikMod.LOGGER.warn("Ошибка нейросети: {}", cause.toString());
                 String reason = cause.getMessage() != null ? cause.getMessage() : "нет связи с сервисом";
-                player.sendSystemMessage(Component.literal("[Дэнчик ИИ] " + reason));
+                player.sendSystemMessage(Component.literal("[" + DenchikMod.PERSONAS.name() + " ИИ] " + reason));
             }
         }));
     }
@@ -242,7 +250,7 @@ public class DenchikEntity extends PathfinderMob {
 
     private void sayText(String text) {
         if (!(level() instanceof ServerLevel server)) return;
-        SubtitlePayload message = new SubtitlePayload(text);
+        SubtitlePayload message = new SubtitlePayload(DenchikMod.PERSONAS.name(), text);
         for (ServerPlayer player : server.players()) {
             if (player.distanceToSqr(this) < 48 * 48) {
                 ServerPlayNetworking.send(player, message);
@@ -255,6 +263,11 @@ public class DenchikEntity extends PathfinderMob {
     @Override
     protected void customServerAiStep(ServerLevel level) {
         super.customServerAiStep(level);
+        if (tickCount % 20 == 0) updateName();
+        if (isDowned()) {
+            stayDown(level);
+            return;
+        }
 
         if (eatCooldown > 0) eatCooldown--;
         if (hunger > 0) hunger--;
@@ -663,6 +676,72 @@ public class DenchikEntity extends PathfinderMob {
         return BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath().endsWith("coal_ore");
     }
 
+    /** Имя над головой берётся из выбранной персоны. */
+    void updateName() {
+        String name = DenchikMod.PERSONAS.name();
+        if (getCustomName() == null || !getCustomName().getString().equals(name)) {
+            setCustomName(Component.literal(name));
+        }
+    }
+
+    // ---------- Без сознания ----------
+
+    /** Лежит без сознания. Поза передаётся клиенту самой игрой. */
+    public boolean isDowned() {
+        return getPose() == Pose.DYING;
+    }
+
+    /**
+     * Вместо смерти падает без сознания. Возвращает false, если смерть настоящая
+     * (команда /kill или падение в пустоту).
+     */
+    boolean fallDown(DamageSource source) {
+        if (!(level() instanceof ServerLevel level) || source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) {
+            return false;
+        }
+        setHealth(1.0f);
+        if (isDowned()) return true;
+        cancelTask(level);
+        calmDown();
+        enemy = null;
+        following = false;
+        quietUntil = 0;
+        say(source.getEntity() instanceof Player ? Phrases.KILLED_BY_PLAYER : Phrases.DEATH);
+        setRemainingFireTicks(0);
+        setSprinting(false);
+        downedAt = tickCount;
+        DenchikMod.MEMORY.feel(Mood.TIRED, 120);
+        setPose(Pose.DYING);
+        return true;
+    }
+
+    private void stayDown(ServerLevel level) {
+        body.stop();
+        setRemainingFireTicks(0);
+        if (tickCount % 10 != 0) return;
+        // лежачего монстры не трогают
+        for (Mob mob : level.getEntitiesOfClass(Mob.class, getBoundingBox().inflate(24.0),
+                m -> m.getTarget() == this)) {
+            mob.setTarget(null);
+        }
+    }
+
+    private void wakeUp(ServerPlayer player) {
+        setPose(Pose.STANDING);
+        setHealth(getMaxHealth() / 2.0f);
+        hits = 0;
+        body.look(player, 60);
+        body.jump();
+        DenchikMod.MEMORY.feel(Mood.ANNOYED, 90);
+        reply(Phrases.REVIVED);
+    }
+
+    /** Лежачий Дэнчик занимает низкую и широкую область, чтобы по нему было легко попасть. */
+    @Override
+    public EntityDimensions getDefaultDimensions(Pose pose) {
+        return pose == Pose.DYING ? EntityDimensions.fixed(1.4f, 0.6f) : super.getDefaultDimensions(pose);
+    }
+
     // ---------- Решения нейросети ----------
 
     private static final Set<String> GESTURES = Set.of("wave", "jump", "crouch", "look");
@@ -680,7 +759,7 @@ public class DenchikEntity extends PathfinderMob {
                 DenchikMod.MEMORY.addFriendship(who, reply.relation());
             }
         }
-        if (!isAlive() || isRemoved()) return;
+        if (!isAlive() || isRemoved() || isDowned()) return;
         boolean here = player != null && player.isAlive() && player.level() == level
                 && distanceToSqr(player) < 32 * 32;
         for (String action : reply.actions()) {
@@ -1017,6 +1096,7 @@ public class DenchikEntity extends PathfinderMob {
 
     public void request(ServerPlayer player, Request request) {
         if (!(level() instanceof ServerLevel level)) return;
+        if (isDowned()) return;
         DenchikMod.MEMORY.meet(player.getStringUUID(), player.getName().getString());
         body.look(player, 40);
         if (angryTime > 0) {
@@ -1110,6 +1190,7 @@ public class DenchikEntity extends PathfinderMob {
     /** Игрок показал блок после просьбы «Сломай блок». Возвращает true, если клик был для Дэнчика. */
     public boolean showBlock(Player player, BlockPos pos) {
         if (!(level() instanceof ServerLevel level) || !player.getUUID().equals(breakAsker)
+                || isDowned()
                 || tickCount > breakAskedUntil) {
             return false;
         }
@@ -1200,6 +1281,10 @@ public class DenchikEntity extends PathfinderMob {
         setItemSlot(EquipmentSlot.MAINHAND, old.getMainHandItem().copy());
         old.setItemSlot(EquipmentSlot.MAINHAND, ItemStack.EMPTY);
         hunger = old.hunger;
+        if (old.isDowned()) {
+            setPose(Pose.DYING);
+            setHealth(1.0f);
+        }
     }
 
     private void dropEverything(ServerLevel level) {
@@ -1401,9 +1486,10 @@ public class DenchikEntity extends PathfinderMob {
     @Override
     protected InteractionResult mobInteract(Player player, InteractionHand hand) {
         if (hand != InteractionHand.MAIN_HAND) return InteractionResult.PASS;
+        if (isDowned()) return InteractionResult.PASS;
         ItemStack held = player.getItemInHand(hand);
         if (level().isClientSide()) {
-            if (held.isEmpty()) menuOpener.run();
+            if (held.isEmpty()) menuOpener.accept(getName().getString());
             return InteractionResult.SUCCESS;
         }
 
@@ -1456,8 +1542,13 @@ public class DenchikEntity extends PathfinderMob {
 
     @Override
     public boolean hurtServer(ServerLevel level, DamageSource source, float amount) {
+        if (isDowned() && !source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) {
+            // будит только удар игрока, и не в первые две секунды, чтобы не поднять добивающим ударом
+            if (source.getEntity() instanceof ServerPlayer player && tickCount - downedAt >= 40) wakeUp(player);
+            return false;
+        }
         boolean hurt = super.hurtServer(level, source, amount);
-        if (!hurt || !isAlive()) return hurt;
+        if (!hurt || !isAlive() || isDowned()) return hurt;
 
         cancelTask(level);
         if (getHealth() <= 6.0f) say(Phrases.LOW_HP, 200);
@@ -1516,6 +1607,7 @@ public class DenchikEntity extends PathfinderMob {
         ContainerHelper.saveAllItems(output, backpack);
         output.putInt("Hunger", hunger);
         output.putBoolean("Guard", guard);
+        output.putBoolean("Downed", isDowned());
         if (leader != null) output.putString("Leader", leader.toString());
     }
 
@@ -1526,6 +1618,7 @@ public class DenchikEntity extends PathfinderMob {
         ContainerHelper.loadAllItems(input, backpack);
         hunger = input.getIntOr("Hunger", 20 * 60 * 3);
         guard = input.getBooleanOr("Guard", false);
+        if (input.getBooleanOr("Downed", false)) setPose(Pose.DYING);
         String saved = input.getStringOr("Leader", "");
         leader = saved.isEmpty() ? null : UUID.fromString(saved);
     }

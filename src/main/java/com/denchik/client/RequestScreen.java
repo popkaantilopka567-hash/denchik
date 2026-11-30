@@ -33,8 +33,8 @@ public class RequestScreen extends Screen {
             new Section("Камень, ножницы, бумага", 0xFFFFE866, Request.ROCK, Request.PAPER),
     };
 
-    public RequestScreen() {
-        super(Component.literal("Дэнчик"));
+    public RequestScreen(String name) {
+        super(Component.literal(name));
     }
 
     private static int panelHeight() {
@@ -106,7 +106,7 @@ public class RequestScreen extends Screen {
             sectionY = bottom;
         }
 
-        String title = "Дэнчик";
+        String title = getTitle().getString();
         graphics.text(this.font, title, (this.width - this.font.width(title)) / 2, y + 6, 0xFFFFFFFF, true);
         super.extractRenderState(graphics, mouseX, mouseY, delta);
     }

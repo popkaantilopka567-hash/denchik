@@ -108,6 +108,8 @@ public final class AiClient {
     private String url = DEFAULT_URL;
     private String model = DEFAULT_MODEL;
     private String prompt = "";
+    /** Описание своей персоны; null означает промпт Дэнчика. */
+    private String persona;
     private boolean busy;
     private boolean scheduled;
     private long blockedUntil;
@@ -134,12 +136,19 @@ public final class AiClient {
             url = read(json, "url", DEFAULT_URL);
             model = read(json, "model", DEFAULT_MODEL);
             String own = read(json, "prompt", "");
-            prompt = (own.isEmpty() ? resource("denchik_prompt.txt") : own) + "\n\n" + RULES;
+            String character = persona != null ? persona : own.isEmpty() ? resource("denchik_prompt.txt") : own;
+            prompt = character + "\n\n" + RULES;
             return null;
         } catch (IOException | RuntimeException e) {
             apiKey = "";
             return "не читается " + file.getFileName() + ": " + e.getMessage();
         }
+    }
+
+    /** Сменить характер: текст персоны или null для Дэнчика. */
+    public synchronized String setPersona(String text) {
+        persona = text;
+        return load();
     }
 
     /** Сохраняет настройки из меню. Свой промпт в файле не трогает. */

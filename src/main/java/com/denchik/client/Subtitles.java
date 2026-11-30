@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 
+import com.denchik.DenchikMod;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -16,12 +17,15 @@ public final class Subtitles {
     /** Букв за тик (20 тиков в секунде). */
     private static final float SPEED = 1.3f;
     private static final int MAX_WIDTH = 300;
-    /** Размер окна субтитров относительно обычного интерфейса. */
-    private static final float SCALE = 0.75f;
+    /** Размер окна при настройке 100% относительно обычного интерфейса. */
+    private static final float BASE_SCALE = 0.75f;
     /** Длительность появления и исчезновения, мс. */
     private static final long ANIMATION = 250;
 
-    private static final Deque<String> queue = new ArrayDeque<>();
+    private record Message(String name, String text) {}
+
+    private static final Deque<Message> queue = new ArrayDeque<>();
+    private static String name = "";
     private static String text;
     private static float typed;
     private static int hold;
@@ -29,9 +33,14 @@ public final class Subtitles {
     private static long shownAt;
     private static long closingAt;
 
+    /** Служебное сообщение самого клиента, от имени выбранной персоны. */
     public static void add(String line) {
+        add(DenchikMod.PERSONAS.name(), line);
+    }
+
+    public static void add(String speaker, String line) {
         if (queue.size() >= 3) queue.removeFirst();
-        queue.addLast(line);
+        queue.addLast(new Message(speaker, line));
     }
 
     public static void tick(Minecraft client) {
@@ -44,8 +53,10 @@ public final class Subtitles {
         if (client.isPaused()) return;
 
         if (text == null) {
-            text = queue.pollFirst();
-            if (text == null) return;
+            Message next = queue.pollFirst();
+            if (next == null) return;
+            name = next.name();
+            text = next.text();
             typed = 0;
             hold = 0;
             shownAt = System.currentTimeMillis();
@@ -59,7 +70,7 @@ public final class Subtitles {
             if (System.currentTimeMillis() - closingAt >= ANIMATION) text = null;
             return;
         }
-        if (typed == 0) {
+        if (typed == 0 && Settings.get().volume > 0) {
             sound = new TypingSound();
             client.getSoundManager().play(sound);
         }
@@ -90,11 +101,12 @@ public final class Subtitles {
         Font font = client.font;
         int screenWidth = client.getWindow().getGuiScaledWidth();
         int screenHeight = client.getWindow().getGuiScaledHeight();
-        int maxWidth = Math.min(MAX_WIDTH, (int) ((screenWidth - 40) / SCALE));
+        float scale = BASE_SCALE * Settings.get().subtitleSize / 100.0f;
+        int maxWidth = Math.min(MAX_WIDTH, (int) ((screenWidth - 40) / scale));
 
         // строки считаем по полному тексту, чтобы слова не прыгали во время печати
         List<String> lines = wrap(font, text, maxWidth);
-        int widest = font.width("Дэнчик");
+        int widest = font.width(name);
         for (String line : lines) widest = Math.max(widest, font.width(line));
 
         int boxWidth = widest + 12;
@@ -115,12 +127,12 @@ public final class Subtitles {
         // дальше координаты считаются от середины нижнего края окна
         graphics.pose().pushMatrix();
         graphics.pose().translate(screenWidth / 2.0f, bottom);
-        graphics.pose().scale(SCALE, SCALE);
+        graphics.pose().scale(scale, scale);
         int x = -boxWidth / 2;
         int y = -boxHeight;
 
         graphics.fill(x, y, x + boxWidth, y + boxHeight, fade(0xB0101010, eased));
-        graphics.text(font, "Дэнчик", x + 6, y + 5, fade(0xFFFFD54A, eased), true);
+        graphics.text(font, name, x + 6, y + 5, fade(0xFFFFD54A, eased), true);
 
         int left = (int) typed;
         int lineY = y + 16;

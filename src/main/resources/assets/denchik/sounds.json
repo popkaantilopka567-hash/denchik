@@ -1,5 +1,8 @@
 {
   "voice": {
     "sounds": [ "denchik:voice" ]
+  },
+  "voice_custom": {
+    "sounds": [ { "name": "denchik:voice", "stream": true } ]
   }
 }
