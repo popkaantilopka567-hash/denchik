@@ -81,4 +81,11 @@ public final class Phrases {
     public static final String[] SHOW_ITEM = {"И что мне с этим делать? ", "Ну, вижу. "};
     public static final String[] CROUCH = {"Чё ты приседаешь, зарядка?", "Кланяешься? Правильно."};
     public static final String[] STARE = {"Чё уставился?", "Дырку протрёшь."};
+
+    public static final String[] GOAL_DONE = {"Сделал, что хотел: ", "Ещё один пункт закрыт: ", "Сам себя не похвалишь... Готово: "};
+    public static final String[] SAW_BIOME = {"О, тут мы ещё не были.", "Новые места. Надеюсь, тут есть что стащить.", "Незнакомая местность. Под ноги смотри."};
+    public static final String[] SAW_HUNGRY = {"У тебя живот урчит на весь биом.", "Поешь, а то бегать разучишься.", "Голодный? Сам виноват."};
+    public static final String[] SAW_RAIN = {"Отлично, мокрые носки обеспечены.", "Льёт. Настроение под стать.", "Погода дрянь."};
+    public static final String[] SAW_MORNING = {"Утро. Дожили.", "Рассвело, мобы пошли гореть.", "Опять утро. Опять дела."};
+    public static final String[] SAW_HIT = {"Нормально тебе прилетело.", "Ауч. Это было больно даже смотреть.", "Следи за хп, герой."};
 }

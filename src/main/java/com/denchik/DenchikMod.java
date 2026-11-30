@@ -38,6 +38,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.level.storage.LevelResource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -45,8 +46,9 @@ public class DenchikMod implements ModInitializer {
     public static final String ID = "denchik";
     public static EntityType<DenchikEntity> DENCHIK;
     public static final Logger LOGGER = LoggerFactory.getLogger(ID);
+    public static final Memory MEMORY = new Memory();
     public static final AiClient AI = new AiClient(
-            FabricLoader.getInstance().getConfigDir().resolve("denchik.json"));
+            FabricLoader.getInstance().getConfigDir().resolve("denchik.json"), MEMORY);
 
     /** Игроки, к которым Дэнчик скоро придёт (мир должен успеть прогрузиться). */
     private final Map<UUID, Integer> arriving = new HashMap<>();
@@ -121,6 +123,20 @@ public class DenchikMod implements ModInitializer {
             WorldWatcher.reset();
             arriving.clear();
         });
+        // память лежит в папке мира
+        ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+            String error = MEMORY.open(server.getWorldPath(LevelResource.ROOT).resolve("denchik-memory.json"),
+                    Progress.friendship(server));
+            if (error != null) LOGGER.warn("Память Дэнчика не прочитана: {}", error);
+        });
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if (server.getTickCount() % 600 == 0) MEMORY.save();
+        });
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            AI.forget();
+            MEMORY.save();
+        });
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> MEMORY.close());
 
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
             LiteralArgumentBuilder<CommandSourceStack> ask = Commands.literal("ask");
@@ -158,21 +174,33 @@ public class DenchikMod implements ModInitializer {
      *
      * @param fallback готовая фраза, если нейросеть недоступна; null означает промолчать
      */
-    static void tell(ServerPlayer player, String fallback, String content, long minGap) {
+    static void tell(ServerPlayer player, String fallback, String content, AiClient.Priority priority,
+            DenchikEntity.Scope scope) {
         MinecraftServer server = ((ServerLevel) player.level()).getServer();
         DenchikEntity denchik = nearest(player);
         String context = denchik != null ? denchik.contextFor(player) : WorldWatcher.journal(player);
-        CompletableFuture<String> answer = AI.ask(content, context, minGap);
+        UUID playerId = player.getUUID();
+        String who = player.getStringUUID();
+        CompletableFuture<Reply> answer = AI.ask(who, content, context, priority);
         if (answer == null) {
-            if (fallback != null) ServerPlayNetworking.send(player, new SubtitlePayload(fallback));
+            if (fallback != null) send(player, who, fallback);
             return;
         }
-        UUID playerId = player.getUUID();
-        answer.whenComplete((text, error) -> server.execute(() -> {
-            String line = error == null ? text : fallback;
+        answer.whenComplete((reply, error) -> server.execute(() -> {
             ServerPlayer target = server.getPlayerList().getPlayer(playerId);
-            if (target != null && line != null) ServerPlayNetworking.send(target, new SubtitlePayload(line));
+            if (target == null) return;
+            if (error != null) {
+                if (fallback != null && !AiClient.isSilent(error)) send(target, who, fallback);
+                return;
+            }
+            if (!reply.text().isEmpty()) ServerPlayNetworking.send(target, new SubtitlePayload(reply.text()));
+            if (denchik != null) denchik.apply(reply, target, scope);
         }));
+    }
+
+    private static void send(ServerPlayer player, String who, String text) {
+        MEMORY.addSaid(who, text);
+        ServerPlayNetworking.send(player, new SubtitlePayload(text));
     }
 
     static DenchikEntity nearest(ServerPlayer player) {

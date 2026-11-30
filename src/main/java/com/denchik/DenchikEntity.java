@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Predicate;
@@ -32,8 +33,6 @@ import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.goal.FloatGoal;
-import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
-import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
 import net.minecraft.world.entity.ai.util.DefaultRandomPos;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.entity.player.Player;
@@ -52,7 +51,10 @@ import net.minecraft.world.level.storage.ValueOutput;
 import net.minecraft.world.phys.Vec3;
 
 public class DenchikEntity extends PathfinderMob {
-    private enum Task { IDLE, MINE, CHEST, BREAK, GIVE, AWAY }
+    private enum Task { IDLE, MINE, CHEST, BREAK, GIVE, AWAY, COME, EXPLORE }
+
+    /** Откуда пришёл ответ нейросети: от этого зависит, какие действия ей разрешены. */
+    enum Scope { CHAT, INITIATIVE, EVENT }
 
     private static final int SEARCH_RADIUS = 8;
 
@@ -60,7 +62,16 @@ public class DenchikEntity extends PathfinderMob {
     private final Map<String[], Integer> cooldowns = new HashMap<>();
     private final Map<BlockPos, Integer> ignored = new HashMap<>();
 
+    private final Body body = new Body(this);
+
     private Task task = Task.IDLE;
+    private UUID taskPlayer;
+    private Vec3 exploreTarget;
+    private boolean following;
+    private int goalFails;
+    private String failure = "";
+    private int aiRelationAt;
+    private int aiAttackAt;
     private BlockPos targetPos;
     private int taskTime;
     private int mineProgress;
@@ -78,6 +89,9 @@ public class DenchikEntity extends PathfinderMob {
     private UUID breakAsker;
     private int breakAskedUntil;
     private int giftXpAt;
+    private int quietUntil;
+    /** Пауза после любой реплики, во время которой он не болтает сам. */
+    private static final int QUIET_TICKS = 20 * 45;
     private int friendAt;
     private int showAt;
     private int crouches;
@@ -108,8 +122,6 @@ public class DenchikEntity extends PathfinderMob {
     @Override
     protected void registerGoals() {
         goalSelector.addGoal(0, new FloatGoal(this));
-        goalSelector.addGoal(5, new LookAtPlayerGoal(this, Player.class, 8.0f));
-        goalSelector.addGoal(6, new RandomLookAroundGoal(this));
     }
 
     @Override
@@ -124,39 +136,65 @@ public class DenchikEntity extends PathfinderMob {
         sayEvent(lines, "");
     }
 
+    /** Прямой ответ игроку: звучит всегда. */
+    private void reply(String[] lines) {
+        sayEvent(lines, "", true);
+    }
+
     private void sayEvent(String[] lines, String detail) {
+        sayEvent(lines, detail, false);
+    }
+
+    private void sayEvent(String[] lines, String detail, boolean direct) {
         if (!(level() instanceof ServerLevel level)) return;
-        String fallback = pick(lines) + detail;
-        if (!DenchikMod.AI.enabled()) {
-            sayText(fallback);
-            return;
-        }
-        CompletableFuture<String> answer = DenchikMod.AI.ask("[Событие] " + Events.describe(lines) + detail,
-                level.getNearestPlayer(this, 48.0) instanceof ServerPlayer near ? contextFor(near) : stateForAi(),
-                Events.isMinor(lines) ? 20000 : 0);
+        if (!direct && Events.isAmbient(lines) && tickCount < quietUntil) return;
+        quietUntil = tickCount + QUIET_TICKS;
+        boolean minor = !direct && (Events.isMinor(lines) || Events.isAmbient(lines));
+        ServerPlayer near = level.getNearestPlayer(this, 48.0) instanceof ServerPlayer found ? found : null;
+        String who = near == null ? Memory.WORLD : near.getStringUUID();
+        String fallback = DenchikMod.MEMORY.fresh(who, lines, detail);
+        CompletableFuture<Reply> answer = DenchikMod.AI.ask(who, "[Событие] " + Events.describe(lines) + detail,
+                near != null ? contextFor(near) : stateForAi(null),
+                minor ? AiClient.Priority.AMBIENT : AiClient.Priority.EVENT);
         if (answer == null) {
-            if (!Events.isMinor(lines)) sayText(fallback);
+            speak(who, fallback);
             return;
         }
         MinecraftServer server = level.getServer();
-        answer.whenComplete((text, error) ->
-                server.execute(() -> sayText(error == null ? text : fallback)));
+        answer.whenComplete((reply, error) -> server.execute(() -> {
+            if (error == null) {
+                respond(reply, near, Scope.EVENT);
+            } else if (!minor && !AiClient.isSilent(error)) {
+                speak(who, fallback);
+            }
+        }));
+    }
+
+    private void speak(String who, String text) {
+        DenchikMod.MEMORY.addSaid(who, text);
+        sayText(text);
+    }
+
+    private void respond(Reply reply, ServerPlayer player, Scope scope) {
+        if (!reply.text().isEmpty()) sayText(reply.text());
+        apply(reply, player, scope);
     }
 
     /** Ответить игроку, который написал в чат. */
     public void chat(ServerPlayer player, String message) {
         if (!(level() instanceof ServerLevel level) || !DenchikMod.AI.enabled()) return;
-        CompletableFuture<String> answer = DenchikMod.AI.ask("[Чат] " + player.getName().getString()
-                + " говорит: " + message, contextFor(player), 2000);
-        if (answer == null) {
-            sayText("Не тараторь, дай подумать.");
-            return;
-        }
+        quietUntil = tickCount + QUIET_TICKS;
+        DenchikMod.MEMORY.meet(player.getStringUUID(), player.getName().getString());
+        CompletableFuture<Reply> answer = DenchikMod.AI.ask(player.getStringUUID(),
+                "[Чат] " + player.getName().getString() + " говорит: " + message, contextFor(player),
+                AiClient.Priority.CHAT);
+        if (answer == null) return;
+        if (isFree()) body.look(player, 100);
         MinecraftServer server = level.getServer();
-        answer.whenComplete((text, error) -> server.execute(() -> {
+        answer.whenComplete((reply, error) -> server.execute(() -> {
             if (error == null) {
-                sayText(text);
-            } else {
+                respond(reply, player, Scope.CHAT);
+            } else if (!(error instanceof AiClient.Skipped)) {
                 Throwable cause = error.getCause() == null ? error : error.getCause();
                 DenchikMod.LOGGER.warn("Ошибка нейросети: {}", cause.toString());
                 String reason = cause.getMessage() != null ? cause.getMessage() : "нет связи с сервисом";
@@ -165,31 +203,30 @@ public class DenchikEntity extends PathfinderMob {
         }));
     }
 
-    /** Обстановка для нейросети: мир, игрок, Дэнчик и недавние события. */
+    /** Обстановка для нейросети: мир, игрок, Дэнчик, память и недавние события. */
     public String contextFor(ServerPlayer player) {
-        return WorldInfo.describe(player) + " " + stateForAi() + " " + WorldWatcher.journal(player);
+        DenchikMod.MEMORY.meet(player.getStringUUID(), player.getName().getString());
+        return WorldInfo.describe(player) + " " + stateForAi(player) + " "
+                + DenchikMod.MEMORY.describe(player.getStringUUID()) + " " + WorldWatcher.journal(player);
     }
 
-    private String stateForAi() {
+    private String stateForAi(ServerPlayer player) {
         String doing = switch (task) {
             case MINE, BREAK -> "добываешь блок";
             case CHEST -> "лезешь в сундук";
             case GIVE -> "несёшь игроку вещи";
             case AWAY -> "отходишь";
-            default -> angryTime > 0 ? "злишься и дерёшься" : guard && leader != null ? "охраняешь игрока"
-                    : leader != null ? "идёшь за игроком" : "занимаешься своими делами";
+            case COME -> "идёшь к игроку";
+            case EXPLORE -> "ходишь на разведку";
+            default -> angryTime > 0 ? "злишься и дерёшься"
+                    : leader == null ? "занимаешься своими делами"
+                    : player != null && !player.getUUID().equals(leader) ? "ходишь за другим игроком"
+                    : guard ? "охраняешь игрока" : "идёшь за игроком";
         };
-        return "(Ты: " + status() + " В руке: " + itemName(getMainHandItem())
-                + ". Сейчас ты " + doing + ". Отношение к игроку: " + attitude() + ".)";
-    }
-
-    private String attitude() {
-        if (!(level() instanceof ServerLevel level)) return "обычное";
-        int value = Progress.friendship(level.getServer());
-        if (value < -10) return "враждебное";
-        if (value < 10) return "настороженное, вы мало знакомы";
-        if (value < 30) return "нормальное";
-        return "дружеское";
+        String result = "(Ты: " + status() + " В руке: " + itemName(getMainHandItem())
+                + ". Сейчас ты " + doing + ". Настроение: " + DenchikMod.MEMORY.mood().title + ". " + plans();
+        if (!failure.isEmpty()) result += " Недавно не вышло: " + failure + ".";
+        return result + ")";
     }
 
     private static String itemName(ItemStack stack) {
@@ -201,10 +238,6 @@ public class DenchikEntity extends PathfinderMob {
         if (cooldowns.getOrDefault(lines, 0) > tickCount) return;
         cooldowns.put(lines, tickCount + cooldown);
         say(lines);
-    }
-
-    private String pick(String[] lines) {
-        return lines[getRandom().nextInt(lines.length)];
     }
 
     private void sayText(String text) {
@@ -227,6 +260,7 @@ public class DenchikEntity extends PathfinderMob {
         if (hunger > 0) hunger--;
         if (hitMemory > 0 && --hitMemory == 0) hits = 0;
 
+        body.tick(level);
         notice(level);
 
         if (tickCount % 5 != 0) {
@@ -251,15 +285,8 @@ public class DenchikEntity extends PathfinderMob {
         handleFood();
         if (task == Task.IDLE && tickCount % 100 == 0) craft(level);
 
-        if (leader != null) {
-            Player player = level.getPlayerByUUID(leader);
-            double limit = task == Task.IDLE ? 12 : 400;
-            if (player != null && distanceToSqr(player) > limit) {
-                cancelTask(level);
-                getNavigation().moveTo(player, 1.2);
-                return;
-            }
-        }
+        if (tickCount % 100 == 0) checkGoal(level);
+        if (follow(level)) return;
 
         switch (task) {
             case IDLE -> idle(level);
@@ -267,6 +294,70 @@ public class DenchikEntity extends PathfinderMob {
             case GIVE -> give(level);
             case AWAY -> goAway(level);
             case CHEST -> lootChest(level);
+            case COME -> come(level);
+            case EXPLORE -> explore(level);
+        }
+    }
+
+    /** Держится рядом с тем, за кем идёт: догоняет издалека и спокойно стоит вблизи. */
+    private boolean follow(ServerLevel level) {
+        Player player = leaderPlayer(level);
+        if (player == null || task == Task.COME || task == Task.AWAY || task == Task.GIVE) return false;
+        double distance = distanceToSqr(player);
+        if (task != Task.IDLE) {
+            if (distance < 400) return false;
+            cancelTask(level);
+        }
+        if (distance > 20) following = true;
+        if (following && distance < 7) {
+            following = false;
+            body.stop();
+            body.look(player, 30);
+        }
+        if (following) body.go(player, distance > 49 || player.isSprinting());
+        return following;
+    }
+
+    Player leaderPlayer(ServerLevel level) {
+        return leader == null ? null : level.getPlayerByUUID(leader);
+    }
+
+    /** Ничем срочным не занят: можно дурачиться. */
+    boolean isFree() {
+        return task == Task.IDLE && angryTime <= 0 && enemy == null;
+    }
+
+    int friendship(Player player) {
+        return DenchikMod.MEMORY.friendship(player.getStringUUID());
+    }
+
+    private void come(ServerLevel level) {
+        taskTime += 5;
+        Player player = taskPlayer == null ? null : level.getPlayerByUUID(taskPlayer);
+        if (player == null || taskTime > 300) {
+            cancelTask(level);
+            return;
+        }
+        if (distanceToSqr(player) > 7.0) {
+            body.go(player, distanceToSqr(player) > 49.0);
+            return;
+        }
+        body.stop();
+        body.look(player, 40);
+        cancelTask(level);
+    }
+
+    private void explore(ServerLevel level) {
+        taskTime += 5;
+        if (exploreTarget == null || taskTime > 300) {
+            cancelTask(level);
+            return;
+        }
+        body.go(exploreTarget, taskTime > 20 && distanceToSqr(exploreTarget) > 100.0);
+        if (distanceToSqr(exploreTarget) < 5.0 || taskTime > 40 && getNavigation().isDone()) {
+            if (goal() == Goal.EXPLORE) countGoal();
+            body.stop();
+            cancelTask(level);
         }
     }
 
@@ -289,13 +380,14 @@ public class DenchikEntity extends PathfinderMob {
         angryTime = 0;
         hits = 0;
         offender = null;
-        getNavigation().stop();
+        body.stop();
     }
 
     private boolean handleMonsters(ServerLevel level) {
         if (enemy != null && !enemy.isAlive()) {
             if (enemy.getLastHurtByMob() == this) {
                 say(Phrases.WIN, 100);
+                DenchikMod.MEMORY.feel(Mood.PLEASED, 90);
                 gainXp(level, 8);
             }
             enemy = null;
@@ -319,6 +411,7 @@ public class DenchikEntity extends PathfinderMob {
 
         if (isCreeper(nearest)) {
             say(Phrases.CREEPER, 200);
+            DenchikMod.MEMORY.feel(Mood.SCARED, 30);
             flee(nearest);
         } else if ((guard || isWeapon(getMainHandItem())) && getHealth() > 6.0f) {
             if (enemy == null) say(Phrases.ATTACK, 200);
@@ -326,6 +419,7 @@ public class DenchikEntity extends PathfinderMob {
             fight(level, nearest);
         } else {
             say(Phrases.SCARED, 200);
+            DenchikMod.MEMORY.feel(Mood.SCARED, 30);
             flee(nearest);
         }
         return true;
@@ -349,20 +443,22 @@ public class DenchikEntity extends PathfinderMob {
     private void flee(LivingEntity threat) {
         if (!getNavigation().isDone() && distanceToSqr(threat) > 16) return;
         Vec3 away = DefaultRandomPos.getPosAway(this, 16, 7, threat.position());
-        if (away != null) getNavigation().moveTo(away.x, away.y, away.z, 1.4);
+        if (away != null) body.go(away, true);
     }
 
     private void fight(ServerLevel level, LivingEntity target) {
-        getLookControl().setLookAt(target, 30.0f, 30.0f);
+        body.look(target, 10);
         if (distanceToSqr(target) > 6.0) {
-            getNavigation().moveTo(target, 1.25);
+            body.go(target, distanceToSqr(target) > 16.0);
         } else if (tickCount % 15 == 0) {
             wave();
             doHurtTarget(level, target);
+        } else if (tickCount % 15 == 10 && getRandom().nextInt(3) == 0) {
+            body.jump(); // «крит», как у игроков
         }
     }
 
-    private void wave() {
+    void wave() {
         swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
     }
 
@@ -388,7 +484,7 @@ public class DenchikEntity extends PathfinderMob {
                 return;
             }
         }
-        say(Phrases.HUNGRY, 20 * 60);
+        say(Phrases.HUNGRY, 20 * 180);
     }
 
     private void eat(ItemStack food) {
@@ -419,34 +515,262 @@ public class DenchikEntity extends PathfinderMob {
             }
         }
 
-        // примерно раз в несколько секунд Дэнчик придумывает себе занятие
+        // примерно раз в несколько секунд Дэнчик берётся за дело
         if (getRandom().nextInt(20) != 0) return;
         ignored.values().removeIf(until -> until < tickCount);
 
         int roll = getRandom().nextInt(10);
         if (leader != null) {
-            if (roll == 9) say(Phrases.IDLE, 20 * 180);
+            if (roll == 9) boredLine();
             return;
         }
-        if (roll < 3 && (!hasFood() || weaponTier(getMainHandItem()) < 3)) {
-            targetPos = findBlock(level, true);
-            if (targetPos != null) {
-                startTask(Task.CHEST);
-                say(Phrases.CHEST_GO, 200);
-            }
-        } else if (roll < 6) {
-            targetPos = findBlock(level, false);
-            if (targetPos != null) {
-                startTask(Task.MINE);
-                say(Phrases.MINE_START, 400);
-            }
-        } else if (roll < 9) {
-            if (leader == null && getNavigation().isDone()) {
+        if (roll < 6) {
+            pursue(level);
+        } else if (roll < 8) {
+            if (getNavigation().isDone()) {
                 Vec3 pos = DefaultRandomPos.getPos(this, 10, 5);
-                if (pos != null) getNavigation().moveTo(pos.x, pos.y, pos.z, 0.9);
+                if (pos != null) body.go(pos, false);
             }
+        } else if (roll == 9) {
+            boredLine();
+        }
+    }
+
+    private void boredLine() {
+        if (DenchikMod.MEMORY.mood() == Mood.CALM) DenchikMod.MEMORY.feel(Mood.BORED, 120);
+        say(Phrases.IDLE, 20 * 360);
+    }
+
+    // ---------- Цели и планы ----------
+
+    /** Текущая цель; если её нет, придумывает новую и следующую за ней. */
+    private Goal goal() {
+        Memory.Self me = DenchikMod.MEMORY.self();
+        Goal current = Goal.parse(me.goal);
+        if (current == null) {
+            current = Goal.parse(me.nextGoal);
+            if (current == null) current = chooseGoal(null);
+            me.goal = current.name();
+            me.nextGoal = chooseGoal(current).name();
+            me.goalCount = 0;
+            DenchikMod.MEMORY.changed();
+        }
+        return current;
+    }
+
+    private Goal chooseGoal(Goal except) {
+        List<Goal> options = new ArrayList<>();
+        for (Goal goal : Goal.values()) {
+            boolean counted = goal == Goal.LOOT || goal == Goal.EXPLORE;
+            if (goal != except && (counted || goalProgress(goal) < goal.need)) options.add(goal);
+        }
+        return options.get(getRandom().nextInt(options.size()));
+    }
+
+    private int goalProgress(Goal goal) {
+        if (!(level() instanceof ServerLevel level)) return 0;
+        return switch (goal) {
+            case WOOD -> count(s -> s.is(ItemTags.LOGS));
+            case COAL -> count(s -> itemId(s).equals("coal"));
+            case IRON -> count(s -> itemId(s).equals("raw_iron") || itemId(s).equals("iron_ingot"));
+            case SWORD -> weaponTier(getMainHandItem()) >= 3 ? 1 : 0;
+            case PICKAXE -> Progress.pickaxe(level.getServer()) >= 3 ? 1 : 0;
+            case LOOT, EXPLORE -> goal.name().equals(DenchikMod.MEMORY.self().goal)
+                    ? DenchikMod.MEMORY.self().goalCount : 0;
+            case FOOD -> count(DenchikEntity::isFood);
+        };
+    }
+
+    private void countGoal() {
+        DenchikMod.MEMORY.self().goalCount++;
+        DenchikMod.MEMORY.changed();
+    }
+
+    private void dropGoal() {
+        DenchikMod.MEMORY.self().goal = "";
+        DenchikMod.MEMORY.changed();
+        goalFails = 0;
+    }
+
+    private void checkGoal(ServerLevel level) {
+        Goal current = goal();
+        if (goalProgress(current) < current.need) return;
+        DenchikMod.MEMORY.self().goalsDone++;
+        dropGoal();
+        DenchikMod.MEMORY.feel(Mood.PLEASED, 180);
+        sayEvent(Phrases.GOAL_DONE, current.title);
+        gainXp(level, 10);
+    }
+
+    private String plans() {
+        Goal current = goal();
+        Goal next = Goal.parse(DenchikMod.MEMORY.self().nextGoal);
+        return "Твоя цель: " + current.title + " (" + goalProgress(current) + " из " + current.need
+                + "), план: " + current.plan + "." + (next == null ? "" : " Потом хочешь " + next.title + ".");
+    }
+
+    /** Делает шаг к своей цели. */
+    private void pursue(ServerLevel level) {
+        if (!hasFood() && getRandom().nextInt(4) == 0 && startChest(level)) return;
+        Goal current = goal();
+        boolean started = switch (current) {
+            case WOOD -> startMine(level, s -> s.is(BlockTags.LOGS));
+            case COAL -> startMine(level, DenchikEntity::isCoalOre);
+            case IRON -> startMine(level, s -> s.is(BlockTags.IRON_ORES));
+            case SWORD, PICKAXE -> startChest(level) || startMine(level, s -> true);
+            case LOOT, FOOD -> startChest(level);
+            case EXPLORE -> startExplore(level);
+        };
+        if (started) {
+            goalFails = 0;
+        } else if (++goalFails >= 8) {
+            dropGoal(); // здесь этого не найти, пора заняться другим
         } else {
-            say(Phrases.IDLE, 20 * 180);
+            startExplore(level);
+        }
+    }
+
+    private boolean startChest(ServerLevel level) {
+        BlockPos found = findBlock(level, true, s -> true);
+        if (found == null) return false;
+        cancelTask(level);
+        targetPos = found;
+        startTask(Task.CHEST);
+        say(Phrases.CHEST_GO, 200);
+        return true;
+    }
+
+    private boolean startMine(ServerLevel level, Predicate<BlockState> wanted) {
+        BlockPos found = findBlock(level, false, wanted);
+        if (found == null) return false;
+        cancelTask(level);
+        targetPos = found;
+        startTask(Task.MINE);
+        say(Phrases.MINE_START, 400);
+        return true;
+    }
+
+    private boolean startExplore(ServerLevel level) {
+        Vec3 pos = DefaultRandomPos.getPos(this, 20, 7);
+        if (pos == null) return false;
+        cancelTask(level);
+        exploreTarget = pos;
+        startTask(Task.EXPLORE);
+        return true;
+    }
+
+    private static boolean isCoalOre(BlockState state) {
+        return BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath().endsWith("coal_ore");
+    }
+
+    // ---------- Решения нейросети ----------
+
+    private static final Set<String> GESTURES = Set.of("wave", "jump", "crouch", "look");
+    private static final Set<String> OWN_DEEDS = Set.of("come", "wood", "ore", "chest", "explore");
+
+    /** Выполняет то, что нейросеть решила вместе с репликой. */
+    void apply(Reply reply, ServerPlayer player, Scope scope) {
+        if (!(level() instanceof ServerLevel level)) return;
+        if (reply.mood() != null) DenchikMod.MEMORY.feel(reply.mood(), 180);
+        if (player != null) {
+            String who = player.getStringUUID();
+            if (!reply.fact().isEmpty() && scope == Scope.CHAT) DenchikMod.MEMORY.addFact(who, reply.fact());
+            if (reply.relation() != 0 && scope == Scope.CHAT && tickCount >= aiRelationAt) {
+                aiRelationAt = tickCount + 20 * 60;
+                DenchikMod.MEMORY.addFriendship(who, reply.relation());
+            }
+        }
+        if (!isAlive() || isRemoved()) return;
+        boolean here = player != null && player.isAlive() && player.level() == level
+                && distanceToSqr(player) < 32 * 32;
+        for (String action : reply.actions()) {
+            boolean allowed = scope == Scope.CHAT || GESTURES.contains(action)
+                    || scope == Scope.INITIATIVE && OWN_DEEDS.contains(action);
+            if (allowed) act(level, here ? player : null, action);
+        }
+    }
+
+    private void act(ServerLevel level, ServerPlayer player, String action) {
+        // во время драки не отвлекается
+        if (angryTime > 0 || enemy != null) return;
+        failure = "";
+        switch (action) {
+            case "wave" -> {
+                if (player != null) body.look(player, 30);
+                wave();
+            }
+            case "jump" -> body.jump();
+            case "crouch" -> body.crouch(2);
+            case "look" -> {
+                if (player != null) body.look(player, 80);
+            }
+            case "wood" -> {
+                if (!startMine(level, s -> s.is(BlockTags.LOGS))) failure = "рядом нет деревьев";
+            }
+            case "ore" -> {
+                if (!startMine(level, s -> !s.is(BlockTags.LOGS))) failure = "рядом не видно открытой руды";
+            }
+            case "chest" -> {
+                if (!startChest(level)) failure = "рядом нет сундуков";
+            }
+            case "explore" -> startExplore(level);
+            case "stay" -> {
+                cancelTask(level);
+                leader = null;
+                guard = false;
+                body.stop();
+            }
+            default -> {
+                if (player != null) actWith(level, player, action);
+            }
+        }
+    }
+
+    private void actWith(ServerLevel level, ServerPlayer player, String action) {
+        switch (action) {
+            case "follow", "guard" -> {
+                cancelTask(level);
+                leader = player.getUUID();
+                guard = action.equals("guard");
+                if (guard) equipWeaponFromBackpack();
+            }
+            case "away" -> {
+                cancelTask(level);
+                leader = null;
+                guard = false;
+                taskPlayer = player.getUUID();
+                startTask(Task.AWAY);
+            }
+            case "come" -> {
+                cancelTask(level);
+                taskPlayer = player.getUUID();
+                startTask(Task.COME);
+            }
+            case "drop" -> {
+                if (friendship(player) < 10) {
+                    failure = "вещи отдаёшь только тем, с кем подружился";
+                } else if (backpack.stream().allMatch(ItemStack::isEmpty) && getMainHandItem().isEmpty()) {
+                    failure = "отдавать нечего";
+                } else {
+                    cancelTask(level);
+                    taskPlayer = player.getUUID();
+                    startTask(Task.GIVE);
+                }
+            }
+            case "food" -> {
+                if (friendship(player) < 10) failure = "едой делишься только с друзьями";
+                else if (distanceToSqr(player) > 36.0 || handFood(level, player) == null) failure = "угостить не вышло";
+            }
+            case "attack" -> {
+                if (friendship(player) < -10 && !player.hasInfiniteMaterials() && distanceToSqr(player) < 256.0
+                        && tickCount >= aiAttackAt) {
+                    aiAttackAt = tickCount + 20 * 300;
+                    cancelTask(level);
+                    angryTime = 20 * 5;
+                    offender = player.getUUID();
+                }
+            }
+            default -> { }
         }
     }
 
@@ -462,6 +786,7 @@ public class DenchikEntity extends PathfinderMob {
         }
         task = Task.IDLE;
         targetPos = null;
+        exploreTarget = null;
     }
 
     private void giveUp(ServerLevel level) {
@@ -469,12 +794,13 @@ public class DenchikEntity extends PathfinderMob {
         cancelTask(level);
     }
 
-    private BlockPos findBlock(ServerLevel level, boolean chest) {
+    private BlockPos findBlock(ServerLevel level, boolean chest, Predicate<BlockState> wanted) {
         BlockPos origin = blockPosition();
         BlockPos best = null;
         for (BlockPos pos : BlockPos.betweenClosed(origin.offset(-SEARCH_RADIUS, -2, -SEARCH_RADIUS),
                 origin.offset(SEARCH_RADIUS, 3, SEARCH_RADIUS))) {
-            boolean fits = chest ? isStorage(level.getBlockEntity(pos)) : isMineable(level, pos);
+            boolean fits = chest ? isStorage(level.getBlockEntity(pos))
+                    : isMineable(level, pos) && wanted.test(level.getBlockState(pos));
             if (!fits || ignored.containsKey(pos)) continue;
             if (best == null || pos.distSqr(origin) < best.distSqr(origin)) best = pos.immutable();
         }
@@ -488,7 +814,7 @@ public class DenchikEntity extends PathfinderMob {
     /** Только брёвна настоящих деревьев и открытые уголь/железо, чтобы не ломать постройки. */
     private boolean isMineable(ServerLevel level, BlockPos pos) {
         BlockState state = level.getBlockState(pos);
-        if (BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath().endsWith("coal_ore") || state.is(BlockTags.IRON_ORES)) {
+        if (isCoalOre(state) || state.is(BlockTags.IRON_ORES)) {
             return level.isEmptyBlock(pos.above()) || level.isEmptyBlock(pos.north()) || level.isEmptyBlock(pos.south())
                     || level.isEmptyBlock(pos.east()) || level.isEmptyBlock(pos.west());
         }
@@ -507,14 +833,13 @@ public class DenchikEntity extends PathfinderMob {
         double x = targetPos.getX() + 0.5;
         double y = targetPos.getY() + 0.5;
         double z = targetPos.getZ() + 0.5;
-        getLookControl().setLookAt(x, y, z);
-        if (distanceToSqr(x, y - 1.0, z) < (task == Task.BREAK ? 20.0 : 9.0)) {
-            getNavigation().stop();
+        double distance = distanceToSqr(x, y - 1.0, z);
+        if (distance < 36.0) body.look(new Vec3(x, y, z), 10);
+        if (distance < (task == Task.BREAK ? 20.0 : 9.0)) {
+            body.stop();
             return true;
         }
-        if (tickCount % 20 == 0 || getNavigation().isDone()) {
-            getNavigation().moveTo(x, targetPos.getY(), z, 1.0);
-        }
+        body.go(new Vec3(x, targetPos.getY(), z), distance > 100.0);
         return false;
     }
 
@@ -531,7 +856,7 @@ public class DenchikEntity extends PathfinderMob {
         if (!reach(level)) return;
 
         mineProgress++;
-        if (mineProgress % 8 == 0) wave();
+        if (mineProgress % 6 == 1) wave();
         level.destroyBlockProgress(getId(), targetPos, Math.min(9, mineProgress * 10 / (60 - Progress.pickaxe(level.getServer()) * 11)));
 
         if (mineProgress >= 60 - Progress.pickaxe(level.getServer()) * 11) {
@@ -589,6 +914,7 @@ public class DenchikEntity extends PathfinderMob {
             sayEvent(Phrases.CHEST_TAKE, String.join(", ", taken));
             gainXp(level, 2);
         }
+        if (goal() == Goal.LOOT) countGoal();
         giveUp(level); // не проверять этот сундук снова пару минут
     }
 
@@ -609,8 +935,8 @@ public class DenchikEntity extends PathfinderMob {
             if (crouches >= 3 && tickCount >= crouchReplyAt) {
                 crouches = 0;
                 crouchReplyAt = tickCount + 20 * 30;
-                getLookControl().setLookAt(player, 30.0f, 30.0f);
-                getJumpControl().jump();
+                body.look(player, 60);
+                body.crouch(3);
                 say(Phrases.CROUCH);
             }
         }
@@ -629,46 +955,52 @@ public class DenchikEntity extends PathfinderMob {
     }
 
     /** Меняет отношение к игроку. Хорошие поступки засчитываются не чаще раза в 10 секунд. */
-    private void befriend(int amount) {
-        if (!(level() instanceof ServerLevel level)) return;
+    private void befriend(Player player, int amount) {
         if (amount > 0) {
             if (tickCount < friendAt) return;
             friendAt = tickCount + 200;
         }
-        Progress.addFriendship(level.getServer(), amount);
+        DenchikMod.MEMORY.addFriendship(player.getStringUUID(), amount);
     }
 
     private void highFive(ServerLevel level, ServerPlayer player) {
         if (distanceToSqr(player) > 16.0) {
             say(Phrases.TOO_FAR);
-        } else if (Progress.friendship(level.getServer()) < -5) {
+        } else if (friendship(player) < -5) {
             say(Phrases.NO_HIGHFIVE);
         } else {
-            getLookControl().setLookAt(player, 30.0f, 30.0f);
+            body.look(player, 40);
             wave();
             level.sendParticles(net.minecraft.core.particles.ParticleTypes.HAPPY_VILLAGER,
                     getX(), getY() + 1.5, getZ(), 8, 0.4, 0.3, 0.4, 0.0);
-            befriend(1);
+            befriend(player, 1);
             say(Phrases.HIGHFIVE);
         }
     }
 
-    private void shareFood(ServerLevel level, ServerPlayer player) {
+    /** Отдаёт игроку одну еду и возвращает её название, или null, если еды нет. */
+    private String handFood(ServerLevel level, ServerPlayer player) {
         for (ItemStack stack : backpack) {
             if (!isFood(stack)) continue;
-            if (Progress.friendship(level.getServer()) < 10) {
-                say(Phrases.GREEDY);
-                return;
-            }
             ItemStack gift = stack.copyWithCount(1);
             String name = itemName(gift);
             stack.shrink(1);
+            body.look(player, 30);
             wave();
             if (!player.getInventory().add(gift)) spawnAtLocation(level, gift);
-            sayEvent(Phrases.SHARE, name);
-            return;
+            return name;
         }
-        say(Phrases.NO_FOOD);
+        return null;
+    }
+
+    private void shareFood(ServerLevel level, ServerPlayer player) {
+        if (!hasFood()) {
+            say(Phrases.NO_FOOD);
+        } else if (friendship(player) < 10) {
+            say(Phrases.GREEDY);
+        } else {
+            sayEvent(Phrases.SHARE, handFood(level, player));
+        }
     }
 
     /** Камень, ножницы, бумага. choice: 0, 1, 2; каждый вариант бьёт следующий. */
@@ -685,6 +1017,8 @@ public class DenchikEntity extends PathfinderMob {
 
     public void request(ServerPlayer player, Request request) {
         if (!(level() instanceof ServerLevel level)) return;
+        DenchikMod.MEMORY.meet(player.getStringUUID(), player.getName().getString());
+        body.look(player, 40);
         if (angryTime > 0) {
             say(Phrases.REFUSE_ANGRY);
             return;
@@ -693,7 +1027,7 @@ public class DenchikEntity extends PathfinderMob {
         boolean chore = request == Request.BREAK || request == Request.MINE
                 || request == Request.DROP || request == Request.GUARD;
         // чем лучше отношения, тем реже вредничает
-        int friendship = Progress.friendship(level.getServer());
+        int friendship = friendship(player);
         if (chore && !refused && friendship < 30 && getRandom().nextInt(friendship < 0 ? 3 : 8) == 0) {
             refused = true;
             say(Phrases.LAZY);
@@ -710,13 +1044,13 @@ public class DenchikEntity extends PathfinderMob {
             case MINE -> {
                 cancelTask(level);
                 ignored.clear();
-                targetPos = findBlock(level, false);
+                targetPos = findBlock(level, false, s -> true);
                 if (targetPos == null) {
                     say(Phrases.NOTHING_TO_MINE);
                     return;
                 }
                 startTask(Task.MINE);
-                say(Phrases.MINE_START);
+                reply(Phrases.MINE_START);
             }
             case DROP -> {
                 if (backpack.stream().allMatch(ItemStack::isEmpty) && getMainHandItem().isEmpty()) {
@@ -724,7 +1058,7 @@ public class DenchikEntity extends PathfinderMob {
                     return;
                 }
                 cancelTask(level);
-                offender = player.getUUID();
+                taskPlayer = player.getUUID();
                 startTask(Task.GIVE);
                 say(Phrases.OK);
             }
@@ -732,8 +1066,8 @@ public class DenchikEntity extends PathfinderMob {
                 cancelTask(level);
                 leader = null;
                 guard = false;
-                offender = player.getUUID();
-                getNavigation().stop();
+                taskPlayer = player.getUUID();
+                body.stop();
                 startTask(Task.AWAY);
                 say(Phrases.AWAY);
             }
@@ -754,14 +1088,13 @@ public class DenchikEntity extends PathfinderMob {
                 cancelTask(level);
                 leader = null;
                 guard = false;
-                getNavigation().stop();
+                body.stop();
                 say(Phrases.STAY);
             }
             case INFO -> sayText(status());
             case HELLO -> {
-                getLookControl().setLookAt(player, 30.0f, 30.0f);
                 wave();
-                befriend(1);
+                befriend(player, 1);
                 say(Phrases.HELLO);
             }
             case HIGHFIVE -> highFive(level, player);
@@ -808,17 +1141,17 @@ public class DenchikEntity extends PathfinderMob {
 
     private void give(ServerLevel level) {
         taskTime += 5;
-        Player player = offender == null ? null : level.getPlayerByUUID(offender);
+        Player player = taskPlayer == null ? null : level.getPlayerByUUID(taskPlayer);
         if (player == null || taskTime > 300) {
             cancelTask(level);
             return;
         }
-        getLookControl().setLookAt(player, 30.0f, 30.0f);
         if (distanceToSqr(player) > 6.0) {
-            getNavigation().moveTo(player, 1.2);
+            body.go(player, distanceToSqr(player) > 49.0);
             return;
         }
-        getNavigation().stop();
+        body.stop();
+        body.look(player, 30);
         wave();
         // сначала рюкзак; оружие отдаёт, только если больше ничего нет
         boolean any = false;
@@ -842,7 +1175,7 @@ public class DenchikEntity extends PathfinderMob {
 
     private void goAway(ServerLevel level) {
         taskTime += 5;
-        Player player = offender == null ? null : level.getPlayerByUUID(offender);
+        Player player = taskPlayer == null ? null : level.getPlayerByUUID(taskPlayer);
         if (player == null || taskTime > 100) {
             cancelTask(level);
             return;
@@ -854,6 +1187,7 @@ public class DenchikEntity extends PathfinderMob {
     public void reset() {
         if (level() instanceof ServerLevel level) cancelTask(level);
         calmDown();
+        following = false;
         enemy = null;
     }
 
@@ -1042,6 +1376,7 @@ public class DenchikEntity extends PathfinderMob {
         if (after > before) {
             applyStats(level);
             heal(4.0f);
+            DenchikMod.MEMORY.feel(Mood.PLEASED, 120);
             sayEvent(Phrases.LEVEL_UP, " Уровень " + after + ".");
         }
     }
@@ -1079,7 +1414,10 @@ public class DenchikEntity extends PathfinderMob {
                 calmDown();
                 say(Phrases.FORGIVE);
             }
-            befriend(3);
+            befriend(player, 3);
+            DenchikMod.MEMORY.countGift(player.getStringUUID());
+            DenchikMod.MEMORY.feel(Mood.PLEASED, 180);
+            quietUntil = 0;
             eat(food);
         } else if (angryTime > 0) {
             say(Phrases.ANGRY, 40);
@@ -1089,7 +1427,9 @@ public class DenchikEntity extends PathfinderMob {
             ItemStack rest = store(gift);
             if (!player.hasInfiniteMaterials()) held.setCount(rest.getCount());
             sayEvent(Phrases.MATERIAL, name);
-            befriend(2);
+            befriend(player, 2);
+            DenchikMod.MEMORY.countGift(player.getStringUUID());
+            DenchikMod.MEMORY.feel(Mood.GRATEFUL, 180);
             if (tickCount >= giftXpAt) {
                 giftXpAt = tickCount + 200;
                 gainXp(level, 2);
@@ -1098,7 +1438,9 @@ public class DenchikEntity extends PathfinderMob {
             ItemStack weapon = held.copyWithCount(1);
             if (!player.hasInfiniteMaterials()) held.shrink(1);
             sayEvent(Phrases.GIFT, " Это " + itemName(weapon) + ".");
-            befriend(4);
+            befriend(player, 4);
+            DenchikMod.MEMORY.countGift(player.getStringUUID());
+            DenchikMod.MEMORY.feel(Mood.GRATEFUL, 240);
             if (weaponTier(weapon) >= weaponTier(getMainHandItem())) {
                 equip(weapon);
             } else {
@@ -1121,7 +1463,9 @@ public class DenchikEntity extends PathfinderMob {
         if (getHealth() <= 6.0f) say(Phrases.LOW_HP, 200);
         if (source.getEntity() instanceof Player player) {
             hits++;
-            befriend(-4);
+            befriend(player, -4);
+            DenchikMod.MEMORY.countHit(player.getStringUUID());
+            DenchikMod.MEMORY.feel(hits == 1 ? Mood.ANNOYED : Mood.ANGRY, 180);
             hitMemory = 20 * 15;
             if (hits == 1) {
                 say(Phrases.WARNING);
@@ -1129,7 +1473,7 @@ public class DenchikEntity extends PathfinderMob {
                 // сообщение + действие: прыжок и погоня за обидчиком
                 angryTime = 20 * 15;
                 offender = player.getUUID();
-                getJumpControl().jump();
+                body.jump();
                 level.broadcastEntityEvent(this, (byte) 13); // частицы злости
                 say(Phrases.ANGRY);
             }

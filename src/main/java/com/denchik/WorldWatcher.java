@@ -36,6 +36,10 @@ public final class WorldWatcher {
         boolean lowHp;
         boolean sleeping;
         boolean storm;
+        boolean rain;
+        boolean dark;
+        boolean hungry;
+        float health;
         String dimension = "";
         long talkAt;
         long lastReaction;
@@ -89,14 +93,15 @@ public final class WorldWatcher {
         note(state, text);
         long now = System.currentTimeMillis();
         if (state.cooldowns.getOrDefault(lines, 0L) > now) return;
-        if (!urgent && now - state.lastReaction < 25_000) return;
+        if (!urgent && now - state.lastReaction < 60_000) return;
         state.cooldowns.put(lines, now + cooldownSeconds * 1000);
         state.lastReaction = now;
-        DenchikMod.tell(player, pick(player, lines), "[Событие] " + text + ".", urgent ? 0 : 8000);
+        DenchikMod.tell(player, pick(player, lines), "[Событие] " + text + ".",
+                urgent ? AiClient.Priority.EVENT : AiClient.Priority.AMBIENT, DenchikEntity.Scope.EVENT);
     }
 
     private static String pick(ServerPlayer player, String[] lines) {
-        return lines[player.getRandom().nextInt(lines.length)];
+        return DenchikMod.MEMORY.fresh(player.getStringUUID(), lines, "");
     }
 
     private static boolean hasDenchik(ServerPlayer player) {
@@ -151,6 +156,32 @@ public final class WorldWatcher {
         if (!first && storm && !state.storm) report(player, Phrases.SAW_STORM, "Началась гроза", 300, false);
         state.storm = storm;
 
+        float health = player.getHealth();
+        if (!first && survival && !lowHp && state.health - health >= 8.0f) {
+            report(player, Phrases.SAW_HIT, "Игрок только что сильно получил по здоровью", 90, false);
+        }
+        state.health = health;
+
+        boolean hungry = survival && player.getFoodData().getFoodLevel() <= 6;
+        if (hungry && !state.hungry) report(player, Phrases.SAW_HUNGRY, "Игрок проголодался", 300, false);
+        state.hungry = hungry;
+
+        boolean overworld = level.dimension() == Level.OVERWORLD;
+        boolean rain = overworld && level.isRaining() && !storm;
+        if (!first && rain && !state.rain) report(player, Phrases.SAW_RAIN, "Пошли осадки", 600, false);
+        state.rain = rain;
+
+        boolean dark = overworld && level.isDarkOutside() && !level.isThundering();
+        if (!first && overworld && state.dark && !dark && !level.isThundering()) {
+            report(player, Phrases.SAW_MORNING, "Наступило утро", 600, false);
+        }
+        state.dark = dark;
+
+        String biome = level.getBiome(player.blockPosition()).getRegisteredName().replace("minecraft:", "");
+        if (DenchikMod.MEMORY.visit(player.getStringUUID(), biome)) {
+            report(player, Phrases.SAW_BIOME, "Вы впервые попали в биом " + biome, 600, false);
+        }
+
         for (int slot = 0; slot < player.getInventory().getContainerSize(); slot++) {
             ItemStack stack = player.getInventory().getItem(slot);
             if (stack.isEmpty()) continue;
@@ -167,10 +198,12 @@ public final class WorldWatcher {
             if (state.talkAt != 0) {
                 DenchikEntity denchik = DenchikMod.nearest(player);
                 if (denchik != null) {
-                    DenchikMod.tell(player, null, "[Инициатива] Если есть повод, сам начни разговор на новую тему.", 30_000);
+                    DenchikMod.tell(player, null, "[Инициатива] Сам начни разговор: поделись планом или желанием, предложи "
+                            + "что-нибудь или задай вопрос. Можно сразу сделать это действием.",
+                            AiClient.Priority.AMBIENT, DenchikEntity.Scope.INITIATIVE);
                 }
             }
-            state.talkAt = now + ThreadLocalRandom.current().nextLong(360_000, 600_000);
+            state.talkAt = now + ThreadLocalRandom.current().nextLong(600_000, 900_000);
         }
     }
 
@@ -239,7 +272,8 @@ public final class WorldWatcher {
         state.drowning = false;
         state.lowHp = false;
         state.lastReaction = System.currentTimeMillis();
-        DenchikMod.tell(player, pick(player, lines), "[Событие] " + text + ". Отреагируй.", 0);
+        DenchikMod.tell(player, pick(player, lines), "[Событие] " + text + ". Отреагируй.",
+                AiClient.Priority.EVENT, DenchikEntity.Scope.EVENT);
     }
 
     public static void onBlockBroken(ServerPlayer player, BlockState block) {

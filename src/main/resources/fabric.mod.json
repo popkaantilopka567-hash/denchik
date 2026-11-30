@@ -3,7 +3,8 @@
   "id": "denchik",
   "version": "${version}",
   "name": "Дэнчик",
-  "description": "NPC Дэнчик: говорит, боится, дерётся, копает и лазит по сундукам.",
+  "description": "Дэнчик - странный и угрюмый типок в твоём мире.",
+  "icon": "assets/denchik/icon.png",
   "environment": "*",
   "entrypoints": {
     "main": ["com.denchik.DenchikMod"],

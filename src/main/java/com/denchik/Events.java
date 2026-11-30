@@ -65,11 +65,22 @@ public final class Events {
             Map.entry(Phrases.GIVE, "Ты отдаёшь игроку свои вещи."),
             Map.entry(Phrases.NOTHING_TO_GIVE, "Игрок просит вещи, а у тебя ничего нет."),
             Map.entry(Phrases.AWAY, "Игрок попросил тебя отойти."),
-            Map.entry(Phrases.GUARD, "Ты согласился защищать игрока."));
+            Map.entry(Phrases.GUARD, "Ты согласился защищать игрока."),
+            Map.entry(Phrases.GOAL_DONE, "Ты добился своей цели: "));
 
     /** Мелочи, которые можно пропустить, если запросы идут слишком часто. */
     private static final Set<String[]> MINOR = Set.of(Phrases.IDLE, Phrases.HURT, Phrases.MINE_START,
             Phrases.MINE_DONE, Phrases.CHEST_GO, Phrases.CHEST_EMPTY, Phrases.NIGHT, Phrases.ATE);
+
+    /** Реплики «от себя»: молчит, если недавно уже что-то говорил. */
+    private static final Set<String[]> AMBIENT = Set.of(Phrases.IDLE, Phrases.HURT, Phrases.MINE_START,
+            Phrases.MINE_DONE, Phrases.CHEST_GO, Phrases.CHEST_EMPTY, Phrases.NIGHT, Phrases.ATE, Phrases.SCARED,
+            Phrases.CREEPER, Phrases.ATTACK, Phrases.WIN, Phrases.HUNGRY, Phrases.LOW_HP, Phrases.GOT_WEAPON,
+            Phrases.CRAFT, Phrases.LEVEL_UP, Phrases.STARE, Phrases.CROUCH, Phrases.CALM, Phrases.GOAL_DONE);
+
+    public static boolean isAmbient(String[] lines) {
+        return AMBIENT.contains(lines);
+    }
 
     public static String describe(String[] lines) {
         return TEXT.getOrDefault(lines, "Скажи что-нибудь.");

@@ -1,5 +1,7 @@
 package com.denchik.client;
 
+import java.util.concurrent.ThreadLocalRandom;
+
 import com.denchik.DenchikMod;
 import net.minecraft.client.resources.sounds.AbstractTickableSoundInstance;
 import net.minecraft.client.resources.sounds.SoundInstance;
@@ -15,7 +17,9 @@ public class TypingSound extends AbstractTickableSoundInstance {
         this.delay = 0;
         this.relative = true;
         this.attenuation = SoundInstance.Attenuation.NONE;
-        this.volume = 1.0f;
+        this.volume = 0.35f;
+        // у каждого сообщения своя скорость и тон: от x0.8 до x1.2
+        this.pitch = ThreadLocalRandom.current().nextFloat(0.8f, 1.2f);
     }
 
     @Override

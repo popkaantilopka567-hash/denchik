@@ -7,7 +7,7 @@ import java.nio.file.Path;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.storage.LevelResource;
 
-/** Развитие Дэнчика: опыт, кирка и отношение к игроку. Хранится в мире и не пропадает после смерти. */
+/** Развитие Дэнчика: опыт и кирка. Хранится в мире и не пропадает после смерти. */
 public final class Progress {
     private Progress() {}
 
@@ -77,15 +77,9 @@ public final class Progress {
         save(server);
     }
 
-    /** Отношение к игроку: от -30 (враг) до 60 (друг). */
+    /** Отношение из старых версий мода. Теперь оно хранится в Memory отдельно для каждого игрока. */
     public static int friendship(MinecraftServer server) {
         load(server);
         return friendship;
-    }
-
-    public static void addFriendship(MinecraftServer server, int amount) {
-        load(server);
-        friendship = Math.max(-30, Math.min(60, friendship + amount));
-        save(server);
     }
 }
